@@ -274,6 +274,35 @@ vless://uuid@host:443?security=tls&type=ws&path=%2F&host=example.com&sni=example
 hysteria2://password@host:443?sni=example.com#node-002
 ```
 
+
+### Подписка VPN из URL (base64)
+
+Парсер **сам** скачивает список нод:
+
+1. В `.env`:
+```env
+VPN_SUBSCRIPTION_URL=https://example.com/sub?token=...
+VPN_SUBSCRIPTION_REFRESH_SEC=3600
+NODES_FILE=nodes.txt
+```
+
+2. При старте (и раз в `VPN_SUBSCRIPTION_REFRESH_SEC`):
+   - GET `VPN_SUBSCRIPTION_URL` (обычный HTTP, без прокси)
+   - тело = base64 (стандартная VPN-подписка)
+   - decode → текст, разбить по строкам
+   - оставить только строки `vless://...` и `hysteria2://...` (и `hy2://...` если встретится)
+   - сохранить снимок в `NODES_FILE` (atomsрно: write temp + rename)
+   - дальше тот же пайплайн: parse nodes → sing-box config → sticky bind
+
+3. Если URL не задан — читать только локальный `NODES_FILE` (как раньше).
+
+4. Ошибки скачивания:
+   - при старте: если есть старый `NODES_FILE` — использовать его и залогировать warning
+   - если файла нет — fail fast с понятной ошибкой
+
+5. Не логировать полный URL подписки с токеном (маскировать query).
+
+
 ### Архитектура (sing-box)
 
 1. Модуль `src/proxy_sandbox.py` (или `scripts/gen_singbox_config.py`):
@@ -301,6 +330,8 @@ hysteria2://password@host:443?sni=example.com#node-002
 ### `.env` дополнение
 
 ```env
+VPN_SUBSCRIPTION_URL=
+VPN_SUBSCRIPTION_REFRESH_SEC=3600
 NODES_FILE=nodes.txt
 SINGBOX_CONFIG=singbox-runtime.json
 PROXY_BASE_PORT=12000
@@ -323,6 +354,7 @@ REBIND_ON_DEAD_NODE=false
 
 ### Требования к реализации в модуле 1
 
+- [ ] Скачивание подписки `VPN_SUBSCRIPTION_URL` (base64) → `nodes.txt`
 - [ ] Парсер `nodes.txt` (vless:// и hysteria2://)
 - [ ] Генерация sing-box config (outbounds + socks inbounds 1:1)
 - [ ] Sticky bind account → local socks port, persist в accounts.json
