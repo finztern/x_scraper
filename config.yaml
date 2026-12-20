@@ -1,0 +1,28 @@
+targets:
+  communities:
+    - id: "1453877367030484992"
+      name: "Design Sphere"
+      enabled: true
+      priority: 1
+    - id: "1699807431709041070"
+      name: "Software Engineering"
+      enabled: true
+      priority: 2
+
+filters:
+  max_age_seconds: 86400
+  min_text_len: 7
+  skip_empty_text: true
+  # X's own `legacy.possibly_sensitive` flag; off by default (TZ specifies text heuristics only)
+  drop_possibly_sensitive: false
+  # NSFW: 18+ content shows up in communities — drop by simple text heuristics (whole-word, case-insensitive)
+  nsfw_keywords:
+    - "onlyfans"
+    - "porn"
+    - "xxx"
+    - "nsfw"
+
+polling:
+  # first page + (pages_per_poll - 1) pages by the bottom cursor
+  pages_per_poll: 1
+  page_size: 20

@@ -1,0 +1,4 @@
+# one link per line, as exported from the VPN panel (vless://, hysteria2://, hy2://)
+# the fragment (#name) becomes the stable node tag — keep tags stable across subscription refreshes
+vless://00000000-0000-0000-0000-000000000000@vpn1.example.com:443?security=tls&type=ws&path=%2F&host=vpn1.example.com&sni=vpn1.example.com#node-001
+hysteria2://password@vpn2.example.com:443?sni=vpn2.example.com#node-002

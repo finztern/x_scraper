@@ -1,0 +1,15 @@
+[
+  {
+    "id": "acc_001",
+    "username": "optional",
+    "cookies": [
+      {"name": "auth_token", "value": "...", "domain": ".x.com"},
+      {"name": "ct0", "value": "...", "domain": ".x.com"}
+    ],
+    "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+    "authorization": null,
+    "proxy": null,
+    "node_tag": null,
+    "enabled": true
+  }
+]

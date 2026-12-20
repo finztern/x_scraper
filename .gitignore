@@ -1,0 +1,17 @@
+# secrets / local state — never commit
+.env
+accounts/accounts.json
+nodes.txt
+singbox-runtime.json
+node_ports.json
+
+# runtime output
+out/*
+!out/.gitkeep
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
