@@ -21,17 +21,21 @@ x_parser/
 ├── main.py
 ├── accounts/
 │   └── accounts.example.json
+├── nodes.txt.example
 ├── src/
 │   ├── __init__.py
 │   ├── config.py
 │   ├── models.py
 │   ├── account_manager.py
+│   ├── proxy_sandbox.py   # parse nodes + generate sing-box config + sticky bind
 │   ├── client.py
 │   ├── collectors/
 │   │   ├── __init__.py
 │   │   └── community.py
 │   ├── mapper.py          # минимальный маппинг (модуль 1)
 │   └── sender.py
+├── scripts/
+│   └── gen_singbox_config.py  # optional CLI
 └── tests/
     └── test_smoke.py
 ```
@@ -252,6 +256,82 @@ Cursor для пагинации: в entries часто есть `cursor-bottom`
 - корректный shutdown по SIGINT
 
 ---
+
+
+
+---
+
+## 6b. Прокси / VPN: 600 нод VLESS + Hysteria2, sticky на аккаунт
+
+У оператора ~600 VPN-нод (VLESS и Hysteria2). Каждый **аккаунт жёстко привязан к одной ноде** (sticky). Ротация нод между аккаунтами запрещена в рантайме — только переназначение при добавлении/удалении аккаунтов.
+
+### Формат нод (`nodes.txt`)
+
+Одна ссылка на строку (как есть из панели):
+
+```text
+vless://uuid@host:443?security=tls&type=ws&path=%2F&host=example.com&sni=example.com#node-001
+hysteria2://password@host:443?sni=example.com#node-002
+```
+
+### Архитектура (sing-box)
+
+1. Модуль `src/proxy_sandbox.py` (или `scripts/gen_singbox_config.py`):
+   - читает `nodes.txt`
+   - генерирует конфиг **sing-box**
+   - для каждой ноды — отдельный локальный inbound:
+     - `socks5://127.0.0.1:12XXX` (порт = база + index)
+   - outbound = соответствующий VLESS или Hysteria2
+2. Запуск sandbox:
+   - `sing-box run -c singbox-runtime.json`
+   - либо docker-compose сервис `proxy_sandbox`
+3. При старте парсера `account_manager`:
+   - загружает аккаунты и список живых local socks портов
+   - если у аккаунта нет `proxy` — **назначает свободную ноду навсегда** и **записывает** в `accounts/accounts.json` поле:
+     ```json
+     "proxy": "socks5://127.0.0.1:12001",
+     "node_tag": "node-001"
+     ```
+   - при следующих запусках использует уже сохранённую привязку
+4. `client.py` всегда ходит **только** через `account.proxy` (curl_cffi `proxy=`).
+5. Если нода/порт мёртв:
+   - `mark_fail` аккаунту
+   - **не** перекидывать на другую ноду автоматически (sticky). Можно флаг `REBIND_ON_DEAD_NODE=false` по умолчанию; `true` — только вручную/явной опцией.
+
+### `.env` дополнение
+
+```env
+NODES_FILE=nodes.txt
+SINGBOX_CONFIG=singbox-runtime.json
+PROXY_BASE_PORT=12000
+SINGBOX_ENABLED=true
+REBIND_ON_DEAD_NODE=false
+```
+
+### `accounts.json` после биндинга
+
+```json
+{
+  "id": "acc_001",
+  "cookies": [ ... ],
+  "user_agent": "...",
+  "proxy": "socks5://127.0.0.1:12001",
+  "node_tag": "node-001",
+  "enabled": true
+}
+```
+
+### Требования к реализации в модуле 1
+
+- [ ] Парсер `nodes.txt` (vless:// и hysteria2://)
+- [ ] Генерация sing-box config (outbounds + socks inbounds 1:1)
+- [ ] Sticky bind account → local socks port, persist в accounts.json
+- [ ] client использует только proxy аккаунта
+- [ ] В README: как запустить sing-box sandbox, как проверить `curl --socks5 127.0.0.1:12001 https://api.ipify.org`
+- [ ] Если `SINGBOX_ENABLED=false` — можно указать готовый `proxy` вручную в accounts.json (для теста без sandbox)
+
+Не тащить mihomo в модуль 1, если хватает sing-box. Hysteria2 и VLESS должны оба поддерживаться в генераторе конфига.
+
 
 ## 7. Чего НЕ делать в модуле 1
 
