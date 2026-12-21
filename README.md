@@ -16,7 +16,7 @@ accounts/accounts.example.json
 nodes.txt.example
 src/config.py               .env + config.yaml loading
 src/models.py               pydantic models / dataclasses
-src/account_manager.py      LRU rotation, cooldown, fail_count -> disable, sticky account->node binding
+src/account_manager.py      fair queue, per-account gap / rate-limit state / cooldown, lease lock, sticky account -> node binding
 src/proxy_sandbox.py        nodes.txt (vless/hysteria2) -> sing-box config (1 local socks5 per node), stable ports
 src/subscription.py         VPN_SUBSCRIPTION_URL (base64) -> nodes.txt (atomic), URL masked in logs
 src/client.py               curl_cffi client, communityTimelineQuery request copied from the HAR
@@ -29,6 +29,7 @@ src/replay.py               offline DRY_RUN source: real responses recorded in H
 scripts/gen_singbox_config.py   optional CLI for the sing-box config
 tests/test_smoke.py         offline tests (Module 1)
 tests/test_module2.py       offline tests (scheduler, metrics, cursor pagination, parallel workers)
+tests/test_account_rotation.py  offline tests (fair queue, gap + jitter, 429/403, rl thresholds, headers)
 ```
 
 ## Install
@@ -231,3 +232,69 @@ public List timeline, user tweets (`/<user>`), user with replies (`/<user>/with_
 
 Note: in the captured session several other endpoints returned 403 *"Your account is suspended and is not permitted
 to access this feature"* (code 64) while `communityTimelineQuery` returned 200 — use healthy accounts for real runs.
+
+## Module 3: fair account queue, gap, rate limits
+
+Spec: [`tz/MODULE_2_ACCOUNTS.md`](tz/MODULE_2_ACCOUNTS.md). Communities / scheduler / mapper are unchanged; the account
+layer got smarter.
+
+* **Fair queue.** `acquire()` hands out the account that has been idle the longest (tie: higher
+  `x-rate-limit-remaining`, then fewer fails). After **every request** (each cursor page is its own request) the account
+  goes to the back of the queue. The lease (`in_use`) is the lock between workers: one account is never used by two
+  workers at once.
+* **Gap.** After a successful request the account is not taken for `MIN_ACCOUNT_GAP_SEC + random(0..ACCOUNT_GAP_JITTER_SEC)`.
+  It is an extra brake on top of the hot/cold community scheduler: a community may be due, the worker still waits for a
+  ready account (it sleeps <= 1 s per poll, no busy loop).
+* **Rate limit (`rl`).** `x-rate-limit-remaining / -limit / -reset` and `Retry-After` are read from every response.
+  `remaining < RL_LOW_THRESHOLD` -> gap >= `RL_LOW_GAP_SEC`; `< RL_CRITICAL_THRESHOLD` -> gap >= `RL_CRITICAL_GAP_SEC`;
+  `0` -> wait until the reset time. A stale value (its reset time has passed) is ignored.
+* **Failures.** 429 (or X error code 88): cooldown `max(2*FAIL_COOLDOWN_BASE_SEC, 120, Retry-After / until reset)`, the wait taken from
+  the headers is capped at one 15-min window. A rate-limited account is **never disabled** because of 429s. 401/403: `min(FAIL_COOLDOWN_MAX_SEC,
+  FAIL_COOLDOWN_BASE_SEC * 2**min(fails, 5))`, disabled after `MAX_FAILS_BEFORE_DISABLE` (fatal X codes disable at once).
+  5xx / network / proxy: `FAIL_COOLDOWN_BASE_SEC`. Successes heal `fail_count` (3 in a row clear it).
+* **Headers per account.** `user-agent` (+ derived `sec-ch-ua*`), `accept-language`, `x-twitter-client-language`,
+  `authorization`, cookies/`ct0` come from the account; `x-client-transaction-id` is new on every request. At start the
+  manager warns about accounts without a `user_agent` or sharing one. The proxy is always the account's sticky one.
+* **State file.** `ACCOUNT_STATE_FILE` (`accounts/state.json`, git-ignored, no cookies inside) keeps timings, rate limits and
+  `fail_count` over restarts, so a restart does not hammer accounts that were just rate limited.
+* **Pages.** `PAGE_STICKY_ACCOUNT=false` (default): page 2/3 of a visit takes the next ready account (cursors are passed
+  between accounts). If X turns out to reject a cursor from another account, set `true`: the visit then waits for the same
+  account (the gap still applies, so it is slower).
+
+### Fill in 10 accounts
+
+1. In `accounts/accounts.json` add 10 objects like in `accounts/accounts.example.json`: own `id` (`acc_001`..`acc_010`), own
+   cookies (`auth_token` + `ct0`) and **a different `user_agent` for each** (a real browser UA of that account).
+2. Leave `proxy` / `node_tag` empty: each account is bound to a free VPN node once and forever.
+3. Throughput is roughly `accounts / (MIN_ACCOUNT_GAP_SEC + jitter/2 + request time)` requests per second: 10 accounts and a
+   15-20 s gap are ~0.55 requests/s. For more speed add accounts (or lower the gap carefully), not workers.
+4. `MAX_WORKERS` empty = `min(accounts, 8)`; more workers than ready accounts only wait.
+
+### Log examples
+
+```text
+acc=acc_001 community=1453877367030484992 page=1/3 cursor=yes fetched=20 kept=19 new=19 sent=19 http=200 collector=200 rl_remaining=460 gap=18s next_in=18s queue_ready=3/5 dropped=-
+acc=acc_002 community=1453877367030484992 page=2/3 cursor=yes fetched=20 kept=19 new=19 sent=19 http=200 collector=200 rl_remaining=440 gap=16s next_in=16s queue_ready=2/5 dropped=-
+acc=acc_003 ...                                                                                           rl_remaining=42  gap=60s next_in=60s queue_ready=1/5   <- rl < 50: longer gap
+account acc_004 fail (1/8, rate_limit): HTTP 429 rate limited | cooldown=300s                                                  <- 429: long cooldown, not hammered
+accounts: enabled=5 disabled=0 ready=1 cooling=3 busy=1
+  avg_gap_sec=17  rl_min=42 rl_p50=440
+  acquire_wait_ms_avg=830
+```
+
+### Check on 1 and on 5+ accounts
+
+```bash
+python -m unittest discover -s tests -v                # all offline tests
+```
+
+1 account: `.env`: `MAX_WORKERS=1`, `MIN_ACCOUNT_GAP_SEC=15`; the same `acc=acc_001` repeats, consecutive lines are
+>= 15 s apart (`gap=15s..20s`), and between them the worker simply waits.
+
+5+ accounts: `DRY_RUN=true python main.py` (real requests, nothing sent to the collector). Expect `acc=` to rotate
+(`acc_001, acc_002, ... acc_005, acc_001 ...`, never the same one twice in a row while `queue_ready` > 0), the same account's
+lines >= `MIN_ACCOUNT_GAP_SEC` apart, and the `accounts:` block once per `METRICS_INTERVAL_SEC`. Quick view:
+
+```bash
+python main.py 2>&1 | grep -E "acc=|accounts:" | sed -E 's/ community=[0-9]+| fetched=.*http=/ http=/'
+```

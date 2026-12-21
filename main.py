@@ -7,13 +7,13 @@ import asyncio
 import logging
 import signal
 import sys
-import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 
-from src.account_manager import AccountManager, AccountState
+from src.account_manager import AccountManager, AccountState, GapInfo
 from src.client import (
     ProxyConnectionError,
+    RateLimitInfo,
     XApiError,
     XAuthConfigError,
     XClient,
@@ -34,8 +34,6 @@ from src.subscription import SubscriptionError, sync_nodes_file
 from src.utils import mask_url, safe_error
 
 log = logging.getLogger("x_scraper")
-
-MAX_RATE_LIMIT_BACKOFF_SEC = 900  # one X rate-limit window
 
 
 class SeenCache:
@@ -148,7 +146,8 @@ class Runner:
     # ------------------------------------------------------------------ page
 
     async def process_page(self, state: AccountState | None, community: CommunityTarget, data: dict, http: int | str,
-                           remaining: int | None, ignore_age: bool = False, page: int = 1, max_pages: int = 1) -> PageStats:
+                           remaining: int | None, ignore_age: bool = False, page: int = 1, max_pages: int = 1,
+                           info: GapInfo | None = None) -> PageStats:
         """parse -> map -> dedup -> send. Returns page stats incl. the bottom cursor."""
         parsed = parse_timeline(data, community.id)
         items: list[dict] = []
@@ -172,20 +171,24 @@ class Runner:
             self.metrics.sent_ok += 1
             self.metrics.items_sent(len(new_items), community.name or community.id)
         target = result.path if result.path else result.status
+        if info is not None:
+            tail = " " + info.fmt()  # rl_remaining gap next_in queue_ready
+        else:
+            tail = f" rl_remaining={remaining}" if remaining is not None else ""
         log.info(
             "acc=%s community=%s page=%d/%d cursor=%s fetched=%d kept=%d new=%d sent=%d http=%s collector=%s%s dropped=%s",
             state.id if state else "replay", community.id, page, max_pages, "yes" if parsed.cursor_bottom else "no",
             len(parsed.tweets), len(items), len(new_items), len(new_items) if result.ok else 0, http,
-            target if new_items else "-", f" rl_remaining={remaining}" if remaining is not None else "",
-            dict(drops) or "-",
+            target if new_items else "-", tail, dict(drops) or "-",
         )
         return PageStats(cursor=parsed.cursor_bottom, fetched=len(parsed.tweets), kept=len(items), new=len(new_items),
                          send_ok=result.ok)
 
     async def fetch_page(self, state: AccountState, community: CommunityTarget, cursor: str | None, page: int,
                          max_pages: int) -> tuple[PageStats | None, str]:
-        """One page with the leased account. Returns (stats, kind): kind is "ok", "account" (account/network problem,
-        lease already given back via mark_fail) or "shape" (community/response problem, lease released neutrally)."""
+        """One page = one request = one lease. The account is ALWAYS given back before this returns (mark_ok /
+        mark_fail / release), so it goes to the back of the fair queue after every request.
+        Returns (stats, kind): "ok", "account" (account/network problem) or "shape" (unexpected response shape)."""
         try:
             res = await self.client.fetch_community_timeline(
                 state.account, community.id, cursor=cursor, count=self.config.polling.page_size
@@ -197,12 +200,13 @@ class Runner:
             return None, "account"
         except XApiError as exc:
             self.metrics.fetch_fail += 1
-            self.manager.mark_fail(state, f"api error: {exc}", fatal=exc.fatal_for_account)
+            kind = "rate_limit" if exc.rate_limited else "soft"
+            self.manager.mark_fail(state, f"api error: {exc}", kind=kind, rl=exc.rate_limit, fatal=exc.fatal_for_account)
             log.error("acc=%s community=%s api error: %s", state.id, community.id, exc)
             return None, "account"
         except XAuthConfigError as exc:
             self.metrics.fetch_fail += 1
-            self.manager.mark_fail(state, str(exc), fatal=True)
+            self.manager.mark_fail(state, str(exc), kind="auth", fatal=True)
             return None, "account"
         except ProxyConnectionError as exc:
             self.metrics.fetch_fail += 1
@@ -219,12 +223,13 @@ class Runner:
             return None, "account"
 
         self.metrics.http[str(res.status)] += 1
+        # lease goes back right after the response (before parse/send): rl headers -> gap -> back of the queue
+        info = self.manager.mark_ok(state, res.rate_limit or RateLimitInfo(remaining=res.rate_limit_remaining))
         try:
             stats = await self.process_page(state, community, res.data, res.status, res.rate_limit_remaining,
-                                            page=page, max_pages=max_pages)
+                                            page=page, max_pages=max_pages, info=info)
         except TimelineShapeError as exc:
             self.metrics.fetch_fail += 1
-            self.manager.release(state)  # not the account's fault
             log.error("acc=%s community=%s unexpected response shape: %s", state.id, community.id, exc)
             return None, "shape"
         self.metrics.fetch_ok += 1
@@ -232,29 +237,39 @@ class Runner:
 
     def _handle_http_error(self, state: AccountState, community: CommunityTarget, exc: XHttpError) -> None:
         log.error("acc=%s community=%s http=%s body=%s", state.id, community.id, exc.status, exc.body[:160].replace("\n", " "))
-        if exc.status == 429:
-            backoff = self.settings.rate_limit_backoff_sec
-            if exc.rate_limit_reset:
-                backoff = max(5.0, min(exc.rate_limit_reset - time.time(), MAX_RATE_LIMIT_BACKOFF_SEC))
-            self.manager.mark_fail(state, "HTTP 429 rate limited", count=False, backoff=backoff)
+        if exc.status == 429 or any(c == 88 for c in exc.error_codes):
+            self.manager.mark_fail(state, "HTTP 429 rate limited", kind="rate_limit", rl=exc.rate_limit)
+        elif exc.status in (401, 403):
+            self.manager.mark_fail(state, f"HTTP {exc.status}", kind="auth", rl=exc.rate_limit, fatal=exc.fatal_for_account)
         else:
-            self.manager.mark_fail(state, f"HTTP {exc.status}", fatal=exc.fatal_for_account)
+            self.manager.mark_fail(state, f"HTTP {exc.status}", kind="soft", rl=exc.rate_limit, fatal=exc.fatal_for_account)
 
     # ----------------------------------------------------------------- visit
 
     async def visit(self, state: AccountState, community: CommunityTarget) -> int:
-        """One community visit with one leased account: page 1 (cursor=null), then up to COMMUNITY_MAX_PAGES by the
-        bottom cursor while pages bring new items. Always gives the account lease and the community back.
-        Returns the number of new items."""
+        """One community visit: page 1 (cursor=null) with the leased `state`, then up to COMMUNITY_MAX_PAGES by the
+        bottom cursor while pages bring new items. Every page is its own request and its own lease: after a page the
+        account goes to the back of the fair queue and the next page takes the next ready account
+        (PAGE_STICKY_ACCOUNT=true: the next page waits for the same account instead, still honouring the gap).
+        Always gives the community back. Returns the number of new items."""
         max_pages = self.settings.community_max_pages
         cursor: str | None = None
         total_new = 0
         pages_ok = 0
         kind = "ok"
+        current: AccountState | None = state
+        last_id = state.id
         for page in range(1, max_pages + 1):
-            stats, kind = await self.fetch_page(state, community, cursor, page, max_pages)
+            if current is None:
+                prefer = last_id if self.settings.page_sticky_account else None
+                current = await self.manager.acquire(self.stop, prefer=prefer)
+                if current is None:  # stop requested / no enabled accounts left
+                    break
+            last_id = current.id
+            stats, kind = await self.fetch_page(current, community, cursor, page, max_pages)
+            current = None  # lease already given back inside fetch_page
             if stats is None:
-                break  # account lease already given back inside fetch_page
+                break
             pages_ok += 1
             total_new += stats.new
             if stats.new == 0:
@@ -267,8 +282,6 @@ class Runner:
             await sleep_or_stop(self.stop, self.settings.community_page_delay_sec)
             if self.stop.is_set():
                 break
-        if kind == "ok":
-            self.manager.mark_ok(state)
         if kind == "account" and pages_ok == 0:
             # the account failed, not the community: give it back as due soon, keep its hot/cold state
             self.scheduler.retry_soon(community.id, self.settings.community_retry_sec)
@@ -284,15 +297,16 @@ class Runner:
                 log.critical("no enabled accounts left — stopping")
                 self.stop.set()
                 return
-            state = await self.manager.acquire(self.stop)  # lease: never handed to two workers at once
-            if state is None:
-                return
             community = self.scheduler.acquire_next()
-            if community is None:  # nothing due: give the account back untouched and wait for the nearest due time
-                self.manager.release_unused(state)
+            if community is None:  # nothing due: wait for the nearest due time
                 wait = self.scheduler.seconds_until_due()
                 await sleep_or_stop(self.stop, 0.5 if wait is None else min(max(wait, 0.1), 5.0))
                 continue
+            # the community is due, but the account gap is an extra brake: wait for a ready account (fair queue + lock)
+            state = await self.manager.acquire(self.stop)
+            if state is None:
+                self.scheduler.retry_soon(community.id, 0.0)
+                continue  # stop requested, or no accounts left (checked at the top of the loop)
             try:
                 await self.visit(state, community)
             except Exception:  # a bug must not kill the worker or leave leases behind
@@ -308,6 +322,7 @@ class Runner:
                 return
             enabled, total = self.manager.stats()
             log.info(self.metrics.format(self.settings.target_items_per_sec, enabled, total))
+            log.info(self.manager.metrics_line())
 
     async def run(self, extra: list[asyncio.Task]) -> None:
         usable = self.manager.usable_count()
@@ -315,6 +330,10 @@ class Runner:
         log.info("starting %d workers, %d accounts, max_pages=%d, hot=%.0fs cold=%.0fs, communities: %s", workers, usable,
                  self.settings.community_max_pages, self.settings.community_interval_hot_sec,
                  self.settings.community_interval_cold_sec, ", ".join(c.id for c in self.config.enabled_communities()))
+        log.info("account fair queue: gap=%.0fs+jitter(0..%.0fs) rl_low<%d->%.0fs rl_critical<%d->%.0fs sticky_pages=%s",
+                 self.settings.min_account_gap_sec, self.settings.account_gap_jitter_sec, self.settings.rl_low_threshold,
+                 self.settings.rl_low_gap_sec, self.settings.rl_critical_threshold, self.settings.rl_critical_gap_sec,
+                 self.settings.page_sticky_account)
         tasks = [asyncio.create_task(self.worker(i)) for i in range(workers)] + [asyncio.create_task(self.metrics_loop())] + extra
         await self.stop.wait()
         log.info("shutting down...")
@@ -324,6 +343,7 @@ class Runner:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self) -> None:
+        self.manager.flush()
         await self.client.close()
         await self.sender.close()
 

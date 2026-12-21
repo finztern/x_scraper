@@ -54,6 +54,39 @@ PROXY_CURL_CODES = {5, 7, 97}
 # X error codes after which the account itself is dead: 64 suspended (seen in HAR), 32/89 bad auth, 326 locked
 FATAL_ACCOUNT_ERROR_CODES = {32, 64, 89, 326}
 
+# X error code 88 = "Rate limit exceeded" (can come with HTTP 200 + body errors, not only as HTTP 429)
+RATE_LIMIT_ERROR_CODES = {88}
+
+
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """Rate-limit data exactly as the response headers carry it (None = header absent)."""
+
+    remaining: int | None = None  # x-rate-limit-remaining
+    limit: int | None = None  # x-rate-limit-limit
+    reset_ts: float | None = None  # x-rate-limit-reset (unix seconds)
+    retry_after: float | None = None  # Retry-After (seconds)
+
+
+def _int_header(headers, name: str) -> int | None:
+    raw = headers.get(name)
+    return int(raw) if raw and str(raw).strip().isdigit() else None
+
+
+def parse_rate_limit(headers) -> RateLimitInfo:
+    retry = headers.get("retry-after")
+    try:
+        retry_after = float(retry) if retry is not None else None
+    except ValueError:  # HTTP-date form is not used by X; ignore
+        retry_after = None
+    reset = _int_header(headers, "x-rate-limit-reset")
+    return RateLimitInfo(
+        remaining=_int_header(headers, "x-rate-limit-remaining"),
+        limit=_int_header(headers, "x-rate-limit-limit"),
+        reset_ts=float(reset) if reset is not None else None,
+        retry_after=retry_after,
+    )
+
 
 class XClientError(Exception):
     """Base class; main.py maps subclasses to AccountManager.mark_fail."""
@@ -72,12 +105,19 @@ class XNetworkError(XClientError):
 
 
 class XHttpError(XClientError):
-    def __init__(self, status: int, body: str, rate_limit_reset: int | None = None, error_codes: tuple[int, ...] = ()):
+    def __init__(self, status: int, body: str, rate_limit_reset: int | None = None, error_codes: tuple[int, ...] = (),
+                 rate_limit: RateLimitInfo | None = None):
         super().__init__(f"HTTP {status}: {body[:200]}")
         self.status = status
         self.body = body
-        self.rate_limit_reset = rate_limit_reset
         self.error_codes = error_codes
+        if rate_limit is None and rate_limit_reset is not None:
+            rate_limit = RateLimitInfo(reset_ts=float(rate_limit_reset))
+        self.rate_limit = rate_limit
+
+    @property
+    def rate_limit_reset(self) -> int | None:
+        return int(self.rate_limit.reset_ts) if self.rate_limit and self.rate_limit.reset_ts is not None else None
 
     @property
     def fatal_for_account(self) -> bool:
@@ -87,13 +127,18 @@ class XHttpError(XClientError):
 class XApiError(XClientError):
     """HTTP 200 but the body carries GraphQL errors or an unexpected shape."""
 
-    def __init__(self, message: str, error_codes: tuple[int, ...] = ()):
+    def __init__(self, message: str, error_codes: tuple[int, ...] = (), rate_limit: RateLimitInfo | None = None):
         super().__init__(message)
         self.error_codes = error_codes
+        self.rate_limit = rate_limit
 
     @property
     def fatal_for_account(self) -> bool:
         return any(c in FATAL_ACCOUNT_ERROR_CODES for c in self.error_codes)
+
+    @property
+    def rate_limited(self) -> bool:
+        return any(c in RATE_LIMIT_ERROR_CODES for c in self.error_codes)
 
 
 @dataclass
@@ -101,6 +146,7 @@ class FetchResult:
     data: dict
     status: int
     rate_limit_remaining: int | None = None
+    rate_limit: RateLimitInfo | None = None
 
 
 def new_transaction_id() -> str:
@@ -184,7 +230,7 @@ class XClient:
             "x-csrf-token": csrf,
             "x-twitter-active-user": "yes",
             "x-twitter-auth-type": "OAuth2Session",
-            "x-twitter-client-language": "en",
+            "x-twitter-client-language": account.client_language or "en",
         }
         if account.timezone:
             headers["timezone"] = account.timezone
@@ -214,25 +260,19 @@ class XClient:
 
         status = resp.status_code
         body = resp.text
+        rate_limit = parse_rate_limit(resp.headers)
         if status >= 400:
-            reset = resp.headers.get("x-rate-limit-reset")
-            raise XHttpError(
-                status,
-                body,
-                rate_limit_reset=int(reset) if reset and reset.isdigit() else None,
-                error_codes=_error_codes(body),
-            )
+            raise XHttpError(status, body, error_codes=_error_codes(body), rate_limit=rate_limit)
         try:
             data = orjson.loads(resp.content)
         except orjson.JSONDecodeError:
-            raise XApiError(f"HTTP {status} but body is not JSON: {body[:200]}") from None
+            raise XApiError(f"HTTP {status} but body is not JSON: {body[:200]}", rate_limit=rate_limit) from None
         if not isinstance(data, dict):
-            raise XApiError(f"unexpected JSON root type {type(data).__name__}")
+            raise XApiError(f"unexpected JSON root type {type(data).__name__}", rate_limit=rate_limit)
         if data.get("errors") and not data.get("data"):
             codes = tuple(e.get("code") for e in data["errors"] if isinstance(e, dict) and isinstance(e.get("code"), int))
-            raise XApiError(f"GraphQL errors: {str(data['errors'])[:300]}", error_codes=codes)
-        remaining = resp.headers.get("x-rate-limit-remaining")
-        return FetchResult(data=data, status=status, rate_limit_remaining=int(remaining) if remaining and remaining.isdigit() else None)
+            raise XApiError(f"GraphQL errors: {str(data['errors'])[:300]}", error_codes=codes, rate_limit=rate_limit)
+        return FetchResult(data=data, status=status, rate_limit_remaining=rate_limit.remaining, rate_limit=rate_limit)
 
     async def close(self) -> None:
         for session in self._sessions.values():

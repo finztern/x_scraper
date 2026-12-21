@@ -69,6 +69,17 @@ class Settings:
     community_retry_sec: float
     max_workers: int  # 0 = auto: min(accounts_enabled, 8)
     metrics_interval_sec: float
+    # module 3: fair account queue / per-account rate limits (all have defaults: older Settings(...) calls keep working)
+    min_account_gap_sec: float = 15.0
+    account_gap_jitter_sec: float = 5.0
+    rl_low_threshold: int = 50
+    rl_critical_threshold: int = 10
+    rl_low_gap_sec: float = 60.0
+    rl_critical_gap_sec: float = 300.0
+    fail_cooldown_base_sec: float = 60.0
+    fail_cooldown_max_sec: float = 1800.0
+    account_state_file: str = "accounts/state.json"  # empty = do not persist
+    page_sticky_account: bool = False  # True: next cursor page waits for the SAME account (still honours the gap)
 
 
 def load_settings(env_file: str | None = ".env") -> Settings:
@@ -106,6 +117,16 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         community_retry_sec=max(0.0, _env_float("COMMUNITY_RETRY_SEC", 3)),
         max_workers=max(0, _env_int("MAX_WORKERS", 0)),
         metrics_interval_sec=max(1.0, _env_float("METRICS_INTERVAL_SEC", 60)),
+        min_account_gap_sec=max(0.0, _env_float("MIN_ACCOUNT_GAP_SEC", 15)),
+        account_gap_jitter_sec=max(0.0, _env_float("ACCOUNT_GAP_JITTER_SEC", 5)),
+        rl_low_threshold=_env_int("RL_LOW_THRESHOLD", 50),
+        rl_critical_threshold=_env_int("RL_CRITICAL_THRESHOLD", 10),
+        rl_low_gap_sec=max(0.0, _env_float("RL_LOW_GAP_SEC", 60)),
+        rl_critical_gap_sec=max(0.0, _env_float("RL_CRITICAL_GAP_SEC", 300)),
+        fail_cooldown_base_sec=max(0.0, _env_float("FAIL_COOLDOWN_BASE_SEC", 60)),
+        fail_cooldown_max_sec=max(0.0, _env_float("FAIL_COOLDOWN_MAX_SEC", 1800)),
+        account_state_file=_env_str("ACCOUNT_STATE_FILE", "accounts/state.json"),
+        page_sticky_account=_env_bool("PAGE_STICKY_ACCOUNT", False),
     )
 
 

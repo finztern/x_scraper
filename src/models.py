@@ -53,6 +53,7 @@ class Account(BaseModel):
     authorization: str | None = None
     timezone: str | None = None
     accept_language: str | None = None
+    client_language: str | None = None  # x-twitter-client-language, default "en"
     proxy: str | None = None
     node_tag: str | None = None
     enabled: bool = True

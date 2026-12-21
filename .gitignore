@@ -1,6 +1,7 @@
 # secrets / local state — never commit
 .env
 accounts/accounts.json
+accounts/state.json
 nodes.txt
 singbox-runtime.json
 node_ports.json

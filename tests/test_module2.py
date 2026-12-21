@@ -228,6 +228,25 @@ class PaginationAndWorkersTests(unittest.TestCase):
         self.assertIn("early stop after page 3/5", joined)
         self.assertEqual(runner.manager.states[0].in_use, False)
 
+    def test_each_page_is_its_own_lease_and_rotates_accounts(self):
+        pages = [_with_cursor(_shift_ids(self.responses[self.cid], self.cid, str(i)), f"C{i}") for i in range(1, 6)]
+        for sticky in (False, True):
+            fake = FakeClient({self.cid: list(pages)})
+            runner = self.runner(3, fake, community_max_pages=3, page_sticky_account=sticky)
+
+            async def go():
+                state = await runner.manager.acquire()
+                await runner.visit(state, CommunityTarget(id=self.cid))
+
+            asyncio.run(go())
+            used = [c[0] for c in fake.calls]
+            self.assertEqual(len(used), 3)
+            if sticky:
+                self.assertEqual(len(set(used)), 1)  # PAGE_STICKY_ACCOUNT: the same account paginates
+            else:
+                self.assertEqual(used, ["acc_001", "acc_002", "acc_003"])  # fair queue: next page, next account
+            self.assertTrue(all(not s.in_use for s in runner.manager.states))
+
     def test_max_pages_limit_and_no_cursor_stop(self):
         pages = [_with_cursor(_shift_ids(self.responses[self.cid], self.cid, str(i)), f"C{i}") for i in range(1, 6)]
         fake = FakeClient({self.cid: pages})
@@ -291,9 +310,9 @@ class PaginationAndWorkersTests(unittest.TestCase):
             self.assertEqual(asyncio.run(go()), 0)
         snap = runner.scheduler.snapshot()[0]
         self.assertEqual((snap["visits"], snap["in_flight"]), (0, False))  # community not penalised, due again
-        self.assertEqual(state.fail_count, 0)  # 429 is a backoff, not a failure
+        self.assertEqual(state.fail_count, 1)  # 429 counts, but a rate-limited account is never disabled for it
         self.assertFalse(state.in_use)
-        self.assertGreater(state.available_at, 0)
+        self.assertGreater(state.next_eligible_ts, state.last_used_ts + 100)  # long cooldown (>= 120 s), no hammering
         self.assertTrue(state.enabled)
         self.assertEqual(runner.metrics.fetch_fail, 1)
 

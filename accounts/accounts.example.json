@@ -7,6 +7,9 @@
       {"name": "ct0", "value": "...", "domain": ".x.com"}
     ],
     "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+    "accept_language": "en-US,en;q=0.9",
+    "client_language": "en",
+    "timezone": null,
     "authorization": null,
     "proxy": null,
     "node_tag": null,
