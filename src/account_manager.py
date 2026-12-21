@@ -191,6 +191,10 @@ class AccountManager:
         state.in_use = False
         state.available_at = time.monotonic() + cooldown
 
+    def release_unused(self, state: AccountState) -> None:
+        """Give the lease back without a request being made (e.g. no community is due): no cooldown, no fail counting."""
+        state.in_use = False
+
     def mark_ok(self, state: AccountState) -> None:
         state.fail_count = 0
         self._release(state, self._settings.account_cooldown_sec)

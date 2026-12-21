@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""x_scraper Module 1: community collector (communityTimelineQuery) -> COLLECTOR_URL /store_items."""
+"""x_scraper Modules 1+2: community collector (communityTimelineQuery) with cursor pagination, multi-account
+workers and a hot/cold scheduler -> COLLECTOR_URL /store_items."""
 from __future__ import annotations
 
 import asyncio
-import itertools
 import logging
 import signal
 import sys
 import time
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
 
 from src.account_manager import AccountManager, AccountState
 from src.client import (
@@ -23,9 +24,11 @@ from src.client import (
 from src.collectors.community import TimelineShapeError, parse_timeline
 from src.config import Settings, load_app_config, load_settings
 from src.mapper import Mapper
+from src.metrics import Metrics
 from src.models import AppConfig, CommunityTarget
 from src.proxy_sandbox import SandboxState, prepare_sandbox, probe_ports
 from src.replay import load_har_community_responses
+from src.scheduler import CommunityScheduler
 from src.sender import Sender
 from src.subscription import SubscriptionError, sync_nodes_file
 from src.utils import mask_url, safe_error
@@ -55,26 +58,6 @@ class SeenCache:
     def release(self, ids: list[str]) -> None:
         for i in ids:
             self._items.pop(i, None)
-
-
-class Metrics:
-    def __init__(self) -> None:
-        self.http: Counter[str] = Counter()
-        self.fetch_ok = 0
-        self.fetch_fail = 0
-        self.sent_ok = 0
-        self.sent_fail = 0
-        self._item_times: deque[float] = deque()
-
-    def items_sent(self, n: int) -> None:
-        now = time.monotonic()
-        self._item_times.extend([now] * n)
-
-    def items_per_sec(self, window: float = 60.0) -> float:
-        now = time.monotonic()
-        while self._item_times and now - self._item_times[0] > window:
-            self._item_times.popleft()
-        return len(self._item_times) / window
 
 
 async def sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
@@ -135,6 +118,15 @@ async def subscription_refresh_loop(settings: Settings, stop: asyncio.Event) -> 
 # ------------------------------------------------------------------ collector
 
 
+@dataclass
+class PageStats:
+    cursor: str | None
+    fetched: int
+    kept: int
+    new: int
+    send_ok: bool = True
+
+
 class Runner:
     def __init__(self, settings: Settings, config: AppConfig, manager: AccountManager, stop: asyncio.Event):
         self.settings = settings
@@ -146,18 +138,22 @@ class Runner:
         self.mapper = Mapper(config.filters)
         self.seen = SeenCache()
         self.metrics = Metrics()
-        self._communities = itertools.cycle(config.enabled_communities())
+        self.scheduler = CommunityScheduler(
+            config.enabled_communities(),
+            hot_sec=settings.community_interval_hot_sec,
+            cold_sec=settings.community_interval_cold_sec,
+            jitter=settings.community_interval_jitter,
+        )
 
-    def next_community(self) -> CommunityTarget:
-        return next(self._communities)
+    # ------------------------------------------------------------------ page
 
     async def process_page(self, state: AccountState | None, community: CommunityTarget, data: dict, http: int | str,
-                           remaining: int | None, ignore_age: bool = False) -> str | None:
-        """parse -> map -> dedup -> send. Returns the bottom cursor."""
-        page = parse_timeline(data, community.id)
+                           remaining: int | None, ignore_age: bool = False, page: int = 1, max_pages: int = 1) -> PageStats:
+        """parse -> map -> dedup -> send. Returns page stats incl. the bottom cursor."""
+        parsed = parse_timeline(data, community.id)
         items: list[dict] = []
         drops: Counter[str] = Counter()
-        for raw in page.tweets:
+        for raw in parsed.tweets:
             item, reason = self.mapper.map(raw, ignore_age=ignore_age)
             if item is None:
                 drops[reason or "?"] += 1
@@ -165,24 +161,31 @@ class Runner:
                 items.append(item)
         fresh_ids = set(self.seen.reserve([i["external_id"] for i in items]))
         new_items = [i for i in items if i["external_id"] in fresh_ids]
+        if len(items) > len(new_items):
+            drops["dup"] += len(items) - len(new_items)
+        self.metrics.drops(drops)
         result = await self.sender.send(new_items, label=f"community_{community.id}")
         if new_items and not result.ok:
             self.seen.release([i["external_id"] for i in new_items])
             self.metrics.sent_fail += 1
         elif new_items:
             self.metrics.sent_ok += 1
-            self.metrics.items_sent(len(new_items))
+            self.metrics.items_sent(len(new_items), community.name or community.id)
         target = result.path if result.path else result.status
         log.info(
-            "acc=%s community=%s fetched=%d kept=%d new=%d sent=%d http=%s collector=%s%s dropped=%s",
-            state.id if state else "replay", community.id, len(page.tweets), len(items), len(new_items),
-            len(new_items) if result.ok else 0, http, target if new_items else "-",
-            f" rl_remaining={remaining}" if remaining is not None else "", dict(drops) or "-",
+            "acc=%s community=%s page=%d/%d cursor=%s fetched=%d kept=%d new=%d sent=%d http=%s collector=%s%s dropped=%s",
+            state.id if state else "replay", community.id, page, max_pages, "yes" if parsed.cursor_bottom else "no",
+            len(parsed.tweets), len(items), len(new_items), len(new_items) if result.ok else 0, http,
+            target if new_items else "-", f" rl_remaining={remaining}" if remaining is not None else "",
+            dict(drops) or "-",
         )
-        return page.cursor_bottom
+        return PageStats(cursor=parsed.cursor_bottom, fetched=len(parsed.tweets), kept=len(items), new=len(new_items),
+                         send_ok=result.ok)
 
-    async def fetch_one(self, state: AccountState, community: CommunityTarget, cursor: str | None) -> tuple[str | None, bool]:
-        """One page with one account. Returns (next_cursor, ok)."""
+    async def fetch_page(self, state: AccountState, community: CommunityTarget, cursor: str | None, page: int,
+                         max_pages: int) -> tuple[PageStats | None, str]:
+        """One page with the leased account. Returns (stats, kind): kind is "ok", "account" (account/network problem,
+        lease already given back via mark_fail) or "shape" (community/response problem, lease released neutrally)."""
         try:
             res = await self.client.fetch_community_timeline(
                 state.account, community.id, cursor=cursor, count=self.config.polling.page_size
@@ -191,41 +194,41 @@ class Runner:
             self.metrics.http[str(exc.status)] += 1
             self.metrics.fetch_fail += 1
             self._handle_http_error(state, community, exc)
-            return None, False
+            return None, "account"
         except XApiError as exc:
             self.metrics.fetch_fail += 1
             self.manager.mark_fail(state, f"api error: {exc}", fatal=exc.fatal_for_account)
             log.error("acc=%s community=%s api error: %s", state.id, community.id, exc)
-            return None, False
+            return None, "account"
         except XAuthConfigError as exc:
             self.metrics.fetch_fail += 1
             self.manager.mark_fail(state, str(exc), fatal=True)
-            return None, False
+            return None, "account"
         except ProxyConnectionError as exc:
             self.metrics.fetch_fail += 1
             self.metrics.http["proxy"] += 1
             self.manager.mark_fail(state, str(exc))
             log.error("acc=%s community=%s %s", state.id, community.id, exc)
             await self.manager.on_dead_node(state)
-            return None, False
+            return None, "account"
         except XNetworkError as exc:
             self.metrics.fetch_fail += 1
             self.metrics.http["network"] += 1
-            self.manager.mark_fail(state, f"network: {exc}")
+            self.manager.mark_fail(state, f"network: {exc}")  # soft: counts towards MAX_FAILS_BEFORE_DISABLE only
             log.error("acc=%s community=%s network error: %s", state.id, community.id, exc)
-            return None, False
+            return None, "account"
 
         self.metrics.http[str(res.status)] += 1
         try:
-            cursor_next = await self.process_page(state, community, res.data, res.status, res.rate_limit_remaining)
+            stats = await self.process_page(state, community, res.data, res.status, res.rate_limit_remaining,
+                                            page=page, max_pages=max_pages)
         except TimelineShapeError as exc:
             self.metrics.fetch_fail += 1
             self.manager.release(state)  # not the account's fault
             log.error("acc=%s community=%s unexpected response shape: %s", state.id, community.id, exc)
-            return None, False
+            return None, "shape"
         self.metrics.fetch_ok += 1
-        self.manager.mark_ok(state)
-        return cursor_next, True
+        return stats, "ok"
 
     def _handle_http_error(self, state: AccountState, community: CommunityTarget, exc: XHttpError) -> None:
         log.error("acc=%s community=%s http=%s body=%s", state.id, community.id, exc.status, exc.body[:160].replace("\n", " "))
@@ -237,15 +240,43 @@ class Runner:
         else:
             self.manager.mark_fail(state, f"HTTP {exc.status}", fatal=exc.fatal_for_account)
 
-    async def poll_community(self, community: CommunityTarget) -> None:
+    # ----------------------------------------------------------------- visit
+
+    async def visit(self, state: AccountState, community: CommunityTarget) -> int:
+        """One community visit with one leased account: page 1 (cursor=null), then up to COMMUNITY_MAX_PAGES by the
+        bottom cursor while pages bring new items. Always gives the account lease and the community back.
+        Returns the number of new items."""
+        max_pages = self.settings.community_max_pages
         cursor: str | None = None
-        for _ in range(max(1, self.config.polling.pages_per_poll)):
-            state = await self.manager.acquire(self.stop)
-            if state is None:
-                return
-            cursor, ok = await self.fetch_one(state, community, cursor)
-            if not ok or not cursor:
-                return
+        total_new = 0
+        pages_ok = 0
+        kind = "ok"
+        for page in range(1, max_pages + 1):
+            stats, kind = await self.fetch_page(state, community, cursor, page, max_pages)
+            if stats is None:
+                break  # account lease already given back inside fetch_page
+            pages_ok += 1
+            total_new += stats.new
+            if stats.new == 0:
+                if page < max_pages and stats.cursor:
+                    log.info("community=%s early stop after page %d/%d: no new items", community.id, page, max_pages)
+                break
+            if not stats.cursor or page >= max_pages or self.stop.is_set():
+                break
+            cursor = stats.cursor
+            await sleep_or_stop(self.stop, self.settings.community_page_delay_sec)
+            if self.stop.is_set():
+                break
+        if kind == "ok":
+            self.manager.mark_ok(state)
+        if kind == "account" and pages_ok == 0:
+            # the account failed, not the community: give it back as due soon, keep its hot/cold state
+            self.scheduler.retry_soon(community.id, self.settings.community_retry_sec)
+        else:
+            delay = self.scheduler.report(community.id, total_new)
+            log.info("community=%s visit done: pages=%d new=%d next in %.0fs (%s)", community.id, pages_ok, total_new,
+                     delay, "hot" if total_new > 0 else "cold")
+        return total_new
 
     async def worker(self, idx: int) -> None:
         while not self.stop.is_set():
@@ -253,24 +284,37 @@ class Runner:
                 log.critical("no enabled accounts left — stopping")
                 self.stop.set()
                 return
-            await self.poll_community(self.next_community())
+            state = await self.manager.acquire(self.stop)  # lease: never handed to two workers at once
+            if state is None:
+                return
+            community = self.scheduler.acquire_next()
+            if community is None:  # nothing due: give the account back untouched and wait for the nearest due time
+                self.manager.release_unused(state)
+                wait = self.scheduler.seconds_until_due()
+                await sleep_or_stop(self.stop, 0.5 if wait is None else min(max(wait, 0.1), 5.0))
+                continue
+            try:
+                await self.visit(state, community)
+            except Exception:  # a bug must not kill the worker or leave leases behind
+                log.exception("worker %d: visit of community %s crashed", idx, community.id)
+                if state.in_use:
+                    self.manager.release(state)
+                self.scheduler.retry_soon(community.id, self.settings.community_retry_sec)
 
     async def metrics_loop(self) -> None:
         while not self.stop.is_set():
-            await sleep_or_stop(self.stop, 30)
+            await sleep_or_stop(self.stop, self.settings.metrics_interval_sec)
+            if self.stop.is_set():
+                return
             enabled, total = self.manager.stats()
-            log.info(
-                "metrics: items/sec(60s)=%.2f (target %.1f) accounts_enabled=%d/%d fetch_ok=%d fetch_fail=%d "
-                "collector_ok=%d collector_fail=%d http=%s",
-                self.metrics.items_per_sec(), self.settings.target_items_per_sec, enabled, total,
-                self.metrics.fetch_ok, self.metrics.fetch_fail, self.metrics.sent_ok, self.metrics.sent_fail,
-                dict(self.metrics.http) or "-",
-            )
+            log.info(self.metrics.format(self.settings.target_items_per_sec, enabled, total))
 
     async def run(self, extra: list[asyncio.Task]) -> None:
-        workers = max(1, min(self.settings.max_concurrency, self.manager.usable_count()))
-        log.info("starting %d workers, %d accounts, communities: %s", workers, self.manager.usable_count(),
-                 ", ".join(c.id for c in self.config.enabled_communities()))
+        usable = self.manager.usable_count()
+        workers = max(1, min(self.settings.max_workers or min(usable, 8), usable))
+        log.info("starting %d workers, %d accounts, max_pages=%d, hot=%.0fs cold=%.0fs, communities: %s", workers, usable,
+                 self.settings.community_max_pages, self.settings.community_interval_hot_sec,
+                 self.settings.community_interval_cold_sec, ", ".join(c.id for c in self.config.enabled_communities()))
         tasks = [asyncio.create_task(self.worker(i)) for i in range(workers)] + [asyncio.create_task(self.metrics_loop())] + extra
         await self.stop.wait()
         log.info("shutting down...")

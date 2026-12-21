@@ -60,6 +60,15 @@ class Settings:
     proxy_base_port: int
     singbox_enabled: bool
     rebind_on_dead_node: bool
+    # module 2: pagination / workers / scheduling / metrics
+    community_max_pages: int
+    community_interval_hot_sec: float
+    community_interval_cold_sec: float
+    community_interval_jitter: float
+    community_page_delay_sec: float
+    community_retry_sec: float
+    max_workers: int  # 0 = auto: min(accounts_enabled, 8)
+    metrics_interval_sec: float
 
 
 def load_settings(env_file: str | None = ".env") -> Settings:
@@ -72,7 +81,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         account_cooldown_sec=_env_float("ACCOUNT_COOLDOWN_SEC", 8),
         max_fails_before_disable=_env_int("MAX_FAILS_BEFORE_DISABLE", 8),
         rate_limit_backoff_sec=_env_float("RATE_LIMIT_BACKOFF_SEC", 300),
-        target_items_per_sec=_env_float("TARGET_ITEMS_PER_SEC", 10),
+        target_items_per_sec=_env_float("TARGET_ITEMS_PER_SEC", 15),
         dry_run=_env_bool("DRY_RUN", False),
         log_level=_env_str("LOG_LEVEL", "INFO").upper(),
         x_bearer_token=_env_str("X_BEARER_TOKEN"),
@@ -89,6 +98,14 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         proxy_base_port=_env_int("PROXY_BASE_PORT", 12000),
         singbox_enabled=_env_bool("SINGBOX_ENABLED", True),
         rebind_on_dead_node=_env_bool("REBIND_ON_DEAD_NODE", False),
+        community_max_pages=max(1, _env_int("COMMUNITY_MAX_PAGES", 3)),
+        community_interval_hot_sec=_env_float("COMMUNITY_INTERVAL_HOT_SEC", 30),
+        community_interval_cold_sec=_env_float("COMMUNITY_INTERVAL_COLD_SEC", 120),
+        community_interval_jitter=min(max(_env_float("COMMUNITY_INTERVAL_JITTER", 0.2), 0.0), 0.9),
+        community_page_delay_sec=max(0.0, _env_float("COMMUNITY_PAGE_DELAY_SEC", 0.5)),
+        community_retry_sec=max(0.0, _env_float("COMMUNITY_RETRY_SEC", 3)),
+        max_workers=max(0, _env_int("MAX_WORKERS", 0)),
+        metrics_interval_sec=max(1.0, _env_float("METRICS_INTERVAL_SEC", 60)),
     )
 
 

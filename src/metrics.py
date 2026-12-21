@@ -1,0 +1,77 @@
+"""Runtime metrics (Module 2): lifetime counters + 60 s sliding windows (new items, drops, per-community new)."""
+from __future__ import annotations
+
+import time
+from collections import Counter, deque
+from typing import Callable
+
+WINDOW_SEC = 60.0
+DROP_ORDER = ("short_text", "too_old", "nsfw", "reply", "dup")
+
+
+class Metrics:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, window: float = WINDOW_SEC):
+        self._clock = clock
+        self._window = window
+        self.http: Counter[str] = Counter()
+        self.fetch_ok = 0
+        self.fetch_fail = 0
+        self.sent_ok = 0
+        self.sent_fail = 0
+        self._new: deque[tuple[float, str, int]] = deque()  # (ts, community name, count) — items accepted by the collector
+        self._drops: deque[tuple[float, str, int]] = deque()  # (ts, reason, count)
+
+    def _trim(self, events: deque, now: float) -> None:
+        while events and now - events[0][0] > self._window:
+            events.popleft()
+
+    # ---------------------------------------------------------------- record
+
+    def items_sent(self, n: int, community: str = "?") -> None:
+        if n > 0:
+            self._new.append((self._clock(), community, n))
+
+    def drops(self, reasons: Counter | dict) -> None:
+        now = self._clock()
+        for reason, n in reasons.items():
+            if n > 0:
+                self._drops.append((now, str(reason), int(n)))
+
+    # ---------------------------------------------------------------- queries
+
+    def items_per_sec(self) -> float:
+        now = self._clock()
+        self._trim(self._new, now)
+        return sum(n for _, _, n in self._new) / self._window
+
+    def new_by_community(self) -> Counter[str]:
+        now = self._clock()
+        self._trim(self._new, now)
+        out: Counter[str] = Counter()
+        for _, name, n in self._new:
+            out[name] += n
+        return out
+
+    def drops_window(self) -> Counter[str]:
+        now = self._clock()
+        self._trim(self._drops, now)
+        out: Counter[str] = Counter()
+        for _, reason, n in self._drops:
+            out[reason] += n
+        return out
+
+    # ------------------------------------------------------------------ text
+
+    def format(self, target: float, accounts_enabled: int, accounts_total: int, top: int = 5) -> str:
+        drops = self.drops_window()
+        parts = [f"{k}={drops.get(k, 0)}" for k in DROP_ORDER]
+        parts += [f"{k}={v}" for k, v in sorted(drops.items()) if k not in DROP_ORDER]
+        top_list = ", ".join(f"{name}={n}" for name, n in self.new_by_community().most_common(top)) or "-"
+        return (
+            f"metrics: new/sec(60s)={self.items_per_sec():.2f} target={target:g} | "
+            f"fetch_ok={self.fetch_ok} fetch_fail={self.fetch_fail} | "
+            f"collector_ok={self.sent_ok} collector_fail={self.sent_fail} | http={dict(self.http) or '-'}\n"
+            f"  drops(60s): {' '.join(parts)}\n"
+            f"  top communities by new(60s): {top_list}\n"
+            f"  accounts_enabled={accounts_enabled}/{accounts_total}"
+        )

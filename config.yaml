@@ -8,6 +8,24 @@ targets:
       name: "Software Engineering"
       enabled: true
       priority: 2
+    # --- add your own communities below (target: 10-30 ids). `id` = the number from the community URL
+    #     https://x.com/i/communities/<id>. Lower `priority` number = visited first when several are due.
+    # - id: "REPLACE_WITH_COMMUNITY_ID"
+    #   name: "Community 3"
+    #   enabled: true
+    #   priority: 3
+    # - id: "REPLACE_WITH_COMMUNITY_ID"
+    #   name: "Community 4"
+    #   enabled: true
+    #   priority: 4
+    # - id: "REPLACE_WITH_COMMUNITY_ID"
+    #   name: "Community 5"
+    #   enabled: true
+    #   priority: 5
+    # - id: "REPLACE_WITH_COMMUNITY_ID"
+    #   name: "Community 6"
+    #   enabled: false   # kept in the file but skipped
+    #   priority: 6
 
 filters:
   max_age_seconds: 86400
@@ -23,6 +41,6 @@ filters:
     - "nsfw"
 
 polling:
-  # first page + (pages_per_poll - 1) pages by the bottom cursor
+  # legacy (Module 1), no longer used: pages per visit are set by COMMUNITY_MAX_PAGES in .env (default 3)
   pages_per_poll: 1
   page_size: 20
