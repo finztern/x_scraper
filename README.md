@@ -30,6 +30,10 @@ scripts/gen_singbox_config.py   optional CLI for the sing-box config
 tests/test_smoke.py         offline tests (Module 1)
 tests/test_module2.py       offline tests (scheduler, metrics, cursor pagination, parallel workers)
 tests/test_account_rotation.py  offline tests (fair queue, gap + jitter, 429/403, rl thresholds, headers)
+scripts/login_account.py   optional Playwright login: cookies + UA + fingerprint -> accounts.json
+scripts/profiles_clean.py   size report / cache cleanup / orphan removal of browser profiles
+src/profiles.py             helpers of both scripts (no Playwright import)
+tests/test_profiles.py      offline tests (fake browser)
 ```
 
 ## Install
@@ -298,3 +302,44 @@ lines >= `MIN_ACCOUNT_GAP_SEC` apart, and the `accounts:` block once per `METRIC
 ```bash
 python main.py 2>&1 | grep -E "acc=|accounts:" | sed -E 's/ community=[0-9]+| fetched=.*http=/ http=/'
 ```
+
+## Login through a browser (optional, Playwright)
+
+The scraper itself stays HTTP-only (`curl_cffi`); Playwright is used **only** by `scripts/login_account.py` to log an
+account in by hand and let the tool collect the data. `main.py` never imports it.
+
+```bash
+pip install -r requirements-login.txt
+playwright install chromium            # or use an installed browser: --channel chrome
+python main.py                          # once, so a new account gets its sticky VPN node (or pass --proxy / --direct)
+python scripts/login_account.py --id acc_003
+```
+
+* A Chromium window opens **through the account's sticky proxy** (so the login IP is the scrape IP). You type login,
+  password and 2FA yourself; nothing is automated or stored. When `auth_token` + `ct0` appear, the window closes.
+* Written into `accounts/accounts.json` for that account (everything else, e.g. `proxy` / `node_tag`, is kept):
+  `cookies` (x.com / twitter.com only), `user_agent`, `accept_language`, `client_language`, `timezone`,
+  `impersonate` (the curl_cffi TLS profile that matches the browser's Chrome version, so UA and TLS agree),
+  `fingerprint` (what the browser reported: UA data, languages, screen, viewport, cores, WebGL renderer; ~1-2 KB),
+  `login_at`. Cookie values are never printed.
+* The profile is reused on the next login (`profiles/<id>/`, git-ignored): same viewport / locale / timezone, usually
+  still logged in. Use `--timezone` / `--locale` once to match the proxy's country.
+* The fingerprint is kept so the **browser** looks the same on every re-login; the HTTP scraper sends only what the
+  headers carry (UA, sec-ch-ua, language, TLS profile). Canvas / WebGL cannot be sent over plain HTTP.
+* Run it while `main.py` is stopped (the scraper holds its own copy of `accounts.json` in memory).
+* Re-login of a dead account (HTTP 401 / code 32): `python scripts/login_account.py --id acc_001`.
+
+### Keeping profiles small
+
+After every login the tool deletes caches, crash reports, GPU/shader caches and service-worker caches and starts Chromium
+with a 1-byte disk cache; cookies, local storage and preferences are kept. A typical profile stays in the low tens of MB.
+
+```bash
+python scripts/profiles_clean.py                   # sizes + cache cleanup of all profiles
+python scripts/profiles_clean.py --dry-run         # only show
+python scripts/profiles_clean.py --prune-orphans   # delete profiles of accounts that are not in accounts.json
+python scripts/profiles_clean.py --wipe acc_003    # delete one profile (cookies stay in accounts.json)
+python scripts/login_account.py --id acc_003 --wipe-after   # no profile kept at all
+```
+
+`PROFILE_MAX_MB` (150) only triggers a warning.

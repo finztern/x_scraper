@@ -80,6 +80,8 @@ class Settings:
     fail_cooldown_max_sec: float = 1800.0
     account_state_file: str = "accounts/state.json"  # empty = do not persist
     page_sticky_account: bool = False  # True: next cursor page waits for the SAME account (still honours the gap)
+    profiles_dir: str = "profiles"  # browser profiles of scripts/login_account.py (git-ignored)
+    profile_max_mb: int = 150  # warn threshold per profile
 
 
 def load_settings(env_file: str | None = ".env") -> Settings:
@@ -127,6 +129,8 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         fail_cooldown_max_sec=max(0.0, _env_float("FAIL_COOLDOWN_MAX_SEC", 1800)),
         account_state_file=_env_str("ACCOUNT_STATE_FILE", "accounts/state.json"),
         page_sticky_account=_env_bool("PAGE_STICKY_ACCOUNT", False),
+        profiles_dir=_env_str("PROFILES_DIR", "profiles"),
+        profile_max_mb=max(10, _env_int("PROFILE_MAX_MB", 150)),
     )
 
 

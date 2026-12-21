@@ -54,6 +54,7 @@ class Account(BaseModel):
     timezone: str | None = None
     accept_language: str | None = None
     client_language: str | None = None  # x-twitter-client-language, default "en"
+    impersonate: str | None = None  # curl_cffi TLS profile matching user_agent (set by scripts/login_account.py)
     proxy: str | None = None
     node_tag: str | None = None
     enabled: bool = True

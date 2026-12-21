@@ -2,6 +2,7 @@
 .env
 accounts/accounts.json
 accounts/state.json
+profiles/
 nodes.txt
 singbox-runtime.json
 node_ports.json

@@ -195,7 +195,7 @@ class XClient:
         session = self._sessions.get(key)
         if session is None:
             session = AsyncSession(
-                impersonate="chrome",
+                impersonate=account.impersonate or "chrome",
                 proxy=curl_proxy_url(account.proxy),
                 timeout=self._settings.request_timeout,
             )
