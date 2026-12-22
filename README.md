@@ -6,6 +6,53 @@ collector `COLLECTOR_URL` (`/store_items`). Spec: [`tz/MODULE_1.md`](tz/MODULE_1
 **Module 2**: cursor pagination, parallel multi-account workers, hot/cold community scheduler, extended metrics.
 Spec: [`tz/MODULE_2.md`](tz/MODULE_2.md) (see [Module 2](#module-2-pagination-workers-scheduler-metrics) below).
 
+## Быстрый старт (Docker, основной способ)
+
+Нужны Docker Engine с Compose 2.24+ ([установка](https://docs.docker.com/engine/install/)). venv, `export` и ручной
+запуск sing-box не нужны.
+
+```bash
+cp .env.example .env
+# в .env: VPN_SUBSCRIPTION_URL, X_BEARER_TOKEN, COLLECTOR_URL, DRY_RUN; PUID/PGID = вывод `id -u` / `id -g`
+cp accounts/accounts.example.json accounts/accounts.json   # вписать cookies auth_token + ct0
+docker compose up -d --build
+docker compose logs -f parser
+```
+
+* Два сервиса: `vpn` (sing-box 1.14.10, подписка и конфиг) и `parser` (`network_mode: service:vpn`, SOCKS на
+  `127.0.0.1`). **Порты на хост не публикуются.**
+* Коллектор на хосте: `COLLECTOR_URL=http://host.docker.internal:9000/store_items`. Он должен слушать `0.0.0.0`;
+  при включённом firewall нужно разрешить доступ из Docker-сетей.
+* Данные на хосте: `accounts/` (cookies, `state.json`), `out/` (DRY_RUN), `state/` (`nodes.txt`, `node_ports.json`,
+  `singbox-runtime.json`), `config.yaml` (communities).
+* Без подписки: положить ссылки vless/hysteria2 в `state/nodes.txt`.
+
+**Переход с запуска через venv** (иначе привязка аккаунт → нода собьётся):
+
+```bash
+cp node_ports.json nodes.txt state/
+```
+
+и проверить в `.env` `COLLECTOR_URL` (не `127.0.0.1`).
+
+### Тесты
+
+```bash
+docker compose run --rm --no-deps parser pytest -q
+```
+
+Эта команда требует **запущенный** `vpn` (после `docker compose up -d`): parser использует его сетевой namespace, и
+без него Compose выдаёт `container missing`. Тесты совсем без vpn, `.env` и сети: `make test`.
+
+### Прочее
+
+* `DRY_RUN=true` без рабочих аккаунтов: один replay из `HAR/` в `out/`, затем parser ждёт (не перезапускается по кругу).
+* `docker compose restart` перезапускает оба сервиса, привязка нод сохраняется в `state/`.
+* Offline-проверка без cookies (replay из `HAR/`): `docker compose run --rm -e DRY_RUN=true parser python main.py`
+  (только пока в `accounts/` нет рабочих аккаунтов; после replay остановить Ctrl+C).
+* Если правка `config.yaml` не подхватилась (редактор заменил файл целиком): `docker compose restart parser`.
+* Логин через Playwright (`scripts/login_account.py`) выполняется на хосте, не в Docker.
+
 ## Layout
 
 ```text
@@ -36,7 +83,7 @@ src/profiles.py             helpers of both scripts (no Playwright import)
 tests/test_profiles.py      offline tests (fake browser)
 ```
 
-## Install
+## Install without Docker (advanced)
 
 Python 3.11+.
 
