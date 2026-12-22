@@ -304,6 +304,7 @@ layer got smarter.
   the headers is capped at one 15-min window. A rate-limited account is **never disabled** because of 429s. 401/403: `min(FAIL_COOLDOWN_MAX_SEC,
   FAIL_COOLDOWN_BASE_SEC * 2**min(fails, 5))`, disabled after `MAX_FAILS_BEFORE_DISABLE` (fatal X codes disable at once).
   5xx / network / proxy: `FAIL_COOLDOWN_BASE_SEC`. Successes heal `fail_count` (3 in a row clear it).
+* **Fingerprint per account.** Пустой или example-`user_agent` заменяется при загрузке на Chrome UA из пула (с подходящими `impersonate` и `accept_language`) и сохраняется в `accounts.json`; `FORCE_REGEN_UA=true` назначает всем заново (после одного запуска убрать).
 * **Headers per account.** `user-agent` (+ derived `sec-ch-ua*`), `accept-language`, `x-twitter-client-language`,
   `authorization`, cookies/`ct0` come from the account; `x-client-transaction-id` is new on every request. At start the
   manager warns about accounts without a `user_agent` or sharing one. The proxy is always the account's sticky one.

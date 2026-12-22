@@ -29,6 +29,7 @@ from typing import Callable
 
 from .client import RateLimitInfo
 from .config import Settings
+from .fingerprint import assign_fingerprints
 from .models import Account
 from .proxy_sandbox import SandboxState, probe_ports
 
@@ -144,8 +145,24 @@ class AccountManager:
             elif not account.enabled:
                 state.disabled_reason = "enabled=false in accounts.json"
             states.append(state)
+        changed = assign_fingerprints([(s.id, s.raw) for s in states], force=settings.force_regen_ua)
+        for s in states:
+            if s.id in changed:
+                for field in ("user_agent", "impersonate", "accept_language", "client_language"):
+                    setattr(s.account, field, s.raw.get(field))
+                log.debug("account %s fingerprint: %s | %s | %s", s.id, s.account.user_agent,
+                          s.account.impersonate, s.account.accept_language)
         _warn_headers_hygiene(states)
-        return cls(settings, path, raw_list, states, **kwargs)
+        manager = cls(settings, path, raw_list, states, **kwargs)
+        if changed:
+            try:
+                manager._save()
+            except OSError as exc:  # same values are derived again next start (stable hash)
+                log.warning("cannot save fingerprints to %s: %s", path, exc)
+        if states:
+            log.info("fingerprint: %d accounts, %d unique user_agents (updated %d)", len(states),
+                     len({s.account.user_agent for s in states}), len(changed))
+        return manager
 
     def usable_count(self) -> int:
         return sum(1 for s in self.states if s.enabled)
