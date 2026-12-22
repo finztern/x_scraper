@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """x_scraper Modules 1+2: community collector (communityTimelineQuery) with cursor pagination, multi-account
-workers and a hot/cold scheduler -> COLLECTOR_URL /store_items."""
+workers and a hot/cold/deep-cold scheduler -> COLLECTOR_URL /store_items."""
 from __future__ import annotations
 
 import asyncio
 import logging
 import signal
 import sys
+import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 
@@ -37,17 +38,26 @@ log = logging.getLogger("x_scraper")
 
 
 class SeenCache:
-    """In-memory dedup of external ids (reserve before send, release if the send failed)."""
+    """In-memory dedup of external ids (reserve before send, release if the send failed), bounded by size and TTL.
+    The TTL must exceed filters.max_age_seconds: an expired id is then too old to be sent again anyway."""
 
-    def __init__(self, maxsize: int = 200_000):
-        self._items: OrderedDict[str, None] = OrderedDict()
+    def __init__(self, maxsize: int = 500_000, ttl: float = 90_000.0, clock=time.monotonic):
+        self._items: OrderedDict[str, float] = OrderedDict()  # id -> first seen; insertion order = age order
         self._maxsize = maxsize
+        self._ttl = ttl
+        self._clock = clock
+
+    def __len__(self) -> int:
+        return len(self._items)
 
     def reserve(self, ids: list[str]) -> list[str]:
+        now = self._clock()
+        while self._items and now - next(iter(self._items.values())) > self._ttl:
+            self._items.popitem(last=False)
         fresh = []
         for i in ids:
             if i not in self._items:
-                self._items[i] = None
+                self._items[i] = now
                 fresh.append(i)
         while len(self._items) > self._maxsize:
             self._items.popitem(last=False)
@@ -123,6 +133,7 @@ class PageStats:
     kept: int
     new: int
     send_ok: bool = True
+    dup: int = 0
 
 
 class Runner:
@@ -134,13 +145,15 @@ class Runner:
         self.client = XClient(settings)
         self.sender = Sender(settings)
         self.mapper = Mapper(config.filters)
-        self.seen = SeenCache()
+        self.seen = SeenCache(settings.seen_max_size, ttl=config.filters.max_age_seconds + 3600)
         self.metrics = Metrics()
         self.scheduler = CommunityScheduler(
             config.enabled_communities(),
             hot_sec=settings.community_interval_hot_sec,
             cold_sec=settings.community_interval_cold_sec,
             jitter=settings.community_interval_jitter,
+            deep_cold_sec=settings.community_interval_deep_cold_sec,
+            deep_cold_after=settings.community_deep_cold_after,
         )
 
     # ------------------------------------------------------------------ page
@@ -163,13 +176,14 @@ class Runner:
         if len(items) > len(new_items):
             drops["dup"] += len(items) - len(new_items)
         self.metrics.drops(drops)
+        self.metrics.items_new(len(new_items), community.name or community.id)
         result = await self.sender.send(new_items, label=f"community_{community.id}")
         if new_items and not result.ok:
             self.seen.release([i["external_id"] for i in new_items])
             self.metrics.sent_fail += 1
         elif new_items:
             self.metrics.sent_ok += 1
-            self.metrics.items_sent(len(new_items), community.name or community.id)
+            self.metrics.items_sent(len(new_items))
         target = result.path if result.path else result.status
         if info is not None:
             tail = " " + info.fmt()  # rl_remaining gap next_in queue_ready
@@ -182,7 +196,7 @@ class Runner:
             target if new_items else "-", tail, dict(drops) or "-",
         )
         return PageStats(cursor=parsed.cursor_bottom, fetched=len(parsed.tweets), kept=len(items), new=len(new_items),
-                         send_ok=result.ok)
+                         send_ok=result.ok, dup=len(items) - len(new_items))
 
     async def fetch_page(self, state: AccountState, community: CommunityTarget, cursor: str | None, page: int,
                          max_pages: int) -> tuple[PageStats | None, str]:
@@ -255,6 +269,7 @@ class Runner:
         max_pages = self.settings.community_max_pages
         cursor: str | None = None
         total_new = 0
+        total_dup = 0
         pages_ok = 0
         kind = "ok"
         current: AccountState | None = state
@@ -272,7 +287,8 @@ class Runner:
                 break
             pages_ok += 1
             total_new += stats.new
-            if stats.new == 0:
+            total_dup += stats.dup
+            if stats.new == 0 and self.settings.community_early_stop:
                 if page < max_pages and stats.cursor:
                     log.info("community=%s early stop after page %d/%d: no new items", community.id, page, max_pages)
                 break
@@ -287,8 +303,8 @@ class Runner:
             self.scheduler.retry_soon(community.id, self.settings.community_retry_sec)
         else:
             delay = self.scheduler.report(community.id, total_new)
-            log.info("community=%s visit done: pages=%d new=%d next in %.0fs (%s)", community.id, pages_ok, total_new,
-                     delay, "hot" if total_new > 0 else "cold")
+            log.info("community=%s visit done: pages=%d new=%d dup=%d next in %.0fs (%s)", community.id, pages_ok,
+                     total_new, total_dup, delay, self.scheduler.tier(community.id))
         return total_new
 
     async def worker(self, idx: int) -> None:
@@ -300,7 +316,7 @@ class Runner:
             community = self.scheduler.acquire_next()
             if community is None:  # nothing due: wait for the nearest due time
                 wait = self.scheduler.seconds_until_due()
-                await sleep_or_stop(self.stop, 0.5 if wait is None else min(max(wait, 0.1), 5.0))
+                await sleep_or_stop(self.stop, 0.5 if wait is None else min(max(wait, 0.1), 1.0))
                 continue
             # the community is due, but the account gap is an extra brake: wait for a ready account (fair queue + lock)
             state = await self.manager.acquire(self.stop)
@@ -323,18 +339,47 @@ class Runner:
             enabled, total = self.manager.stats()
             log.info(self.metrics.format(self.settings.target_items_per_sec, enabled, total))
             log.info(self.manager.metrics_line())
+            c = self.scheduler.counts()
+            log.info("communities: total=%d due=%d in_flight=%d hot=%d cold=%d deep=%d unvisited=%d seen_ids=%d",
+                     c["total"], c["due"], c["in_flight"], c["hot"], c["cold"], c["deep"], c["new"], len(self.seen))
+
+    def reload_communities(self) -> None:
+        """Re-read the communities from config.yaml; a broken or empty file keeps the current list."""
+        try:
+            config = load_app_config(self.settings.config_file)
+        except Exception as exc:  # half-saved file, YAML / validation error
+            log.warning("config reload failed, keeping the current list: %s", exc)
+            return
+        enabled = config.enabled_communities()
+        if not enabled:
+            log.warning("config reload: no enabled communities, keeping the current list")
+            return
+        added, removed = self.scheduler.update(enabled)
+        self.config.communities = config.communities
+        if added or removed:
+            log.info("config reloaded: +%d -%d communities, total=%d", added, removed, len(self.scheduler))
+
+    async def reload_loop(self) -> None:
+        while not self.stop.is_set():
+            await sleep_or_stop(self.stop, self.settings.config_reload_sec)
+            if not self.stop.is_set():
+                self.reload_communities()
 
     async def run(self, extra: list[asyncio.Task]) -> None:
         usable = self.manager.usable_count()
-        workers = max(1, min(self.settings.max_workers or min(usable, 8), usable))
-        log.info("starting %d workers, %d accounts, max_pages=%d, hot=%.0fs cold=%.0fs, communities: %s", workers, usable,
-                 self.settings.community_max_pages, self.settings.community_interval_hot_sec,
-                 self.settings.community_interval_cold_sec, ", ".join(c.id for c in self.config.enabled_communities()))
+        workers = max(1, min(self.settings.max_workers or usable, usable))
+        s = self.settings
+        log.info("starting %d workers, %d accounts, %d communities, max_pages=%d, early_stop=%s, hot=%.0fs cold=%.0fs "
+                 "deep=%.0fs(after %d)", workers, usable, len(self.scheduler), s.community_max_pages,
+                 s.community_early_stop, s.community_interval_hot_sec, s.community_interval_cold_sec,
+                 s.community_interval_deep_cold_sec, s.community_deep_cold_after)
         log.info("account fair queue: gap=%.0fs+jitter(0..%.0fs) rl_low<%d->%.0fs rl_critical<%d->%.0fs sticky_pages=%s",
                  self.settings.min_account_gap_sec, self.settings.account_gap_jitter_sec, self.settings.rl_low_threshold,
                  self.settings.rl_low_gap_sec, self.settings.rl_critical_threshold, self.settings.rl_critical_gap_sec,
                  self.settings.page_sticky_account)
         tasks = [asyncio.create_task(self.worker(i)) for i in range(workers)] + [asyncio.create_task(self.metrics_loop())] + extra
+        if self.settings.config_reload_sec > 0:
+            tasks.append(asyncio.create_task(self.reload_loop()))
         await self.stop.wait()
         log.info("shutting down...")
         _, pending = await asyncio.wait(tasks, timeout=self.settings.request_timeout + 5)

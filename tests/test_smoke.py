@@ -196,7 +196,8 @@ class HarMappingTests(unittest.TestCase):
                 self.assertIn(item["external_id"], rest_ids)
                 self.assertEqual(item["url"], f"https://x.com/{item['username']}/status/{item['external_id']}")
                 self.assertRegex(item["created_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
-                self.assertTrue(item["raw_content"].startswith(raw.text))
+                self.assertTrue(item["content"].startswith(raw.text))
+                self.assertNotIn("raw" + "_content", item)
                 self.assertEqual(item["source"], f"community:{cid}")
         self.assertGreater(total, 30)
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # ---------------------------------------------------------------- config.yaml
@@ -13,7 +13,12 @@ class CommunityTarget(BaseModel):
     id: str
     name: str = ""
     enabled: bool = True
-    priority: int = 100
+    priority: int = 0  # higher = visited first among due communities
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _id_to_str(cls, value: Any) -> Any:
+        return str(value) if isinstance(value, int) else value  # unquoted id in YAML
 
 
 class FiltersConfig(BaseModel):
@@ -35,7 +40,7 @@ class AppConfig(BaseModel):
     polling: PollingConfig = Field(default_factory=PollingConfig)
 
     def enabled_communities(self) -> list[CommunityTarget]:
-        return sorted((c for c in self.communities if c.enabled), key=lambda c: c.priority)
+        return sorted((c for c in self.communities if c.enabled), key=lambda c: -c.priority)
 
 
 # ------------------------------------------------------------------- accounts

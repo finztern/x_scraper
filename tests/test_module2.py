@@ -50,7 +50,7 @@ class SchedulerTests(unittest.TestCase):
         return sched, clock
 
     def test_priority_order_and_lease(self):
-        sched, _ = self.make([("b", "B", 2), ("a", "A", 1), ("c", "C", 3)])
+        sched, _ = self.make([("b", "B", 2), ("a", "A", 3), ("c", "C", 1)])
         self.assertEqual([sched.acquire_next().id for _ in range(3)], ["a", "b", "c"])
         self.assertIsNone(sched.acquire_next())  # all in flight: nobody gets the same community twice
         self.assertIsNone(sched.seconds_until_due())
@@ -106,15 +106,46 @@ class SchedulerTests(unittest.TestCase):
             clock.now += 200
 
 
+class ThroughputTests(unittest.TestCase):
+    def test_deep_cold_after_k_empty_visits_and_reset(self):
+        clock = FakeClock()
+        sched = CommunityScheduler(targets(("a", "A", 0)), hot_sec=25, cold_sec=120, jitter=0, clock=clock,
+                                   deep_cold_sec=600, deep_cold_after=3)
+        self.assertEqual([sched.report("a", 0) for _ in range(3)], [120, 120, 600])
+        self.assertEqual(sched.counts()["deep"], 1)
+        self.assertEqual(sched.report("a", 1), 25)
+        self.assertEqual(sched.report("a", 0), 120)
+
+    def test_reload_500_communities_and_removal_in_flight(self):
+        sched = CommunityScheduler([CommunityTarget(id="0")], jitter=0)
+        sched.acquire_next()
+        many = [CommunityTarget(id=i) for i in range(1, 501)]  # int ids, as unquoted YAML gives
+        self.assertEqual(sched.update(many), (500, 1))
+        sched.report("0", 3)  # removed while in flight: ignored
+        sched.retry_soon("0")
+        self.assertEqual((len(sched), sched.counts()["due"]), (500, 500))
+
+    def test_seen_cache_expires(self):
+        clock = FakeClock()
+        seen = main_module.SeenCache(maxsize=2, ttl=10, clock=clock)
+        self.assertEqual(seen.reserve(["1", "1", "2", "3"]), ["1", "2", "3"])
+        self.assertEqual(len(seen), 2)
+        clock.now += 11
+        self.assertEqual(seen.reserve(["3"]), ["3"])
+        self.assertEqual(len(seen), 1)
+
+
 class MetricsTests(unittest.TestCase):
     def test_windows_and_format(self):
         clock = FakeClock(0)
         m = Metrics(clock=clock)
-        m.items_sent(12, "Design Sphere")
-        m.items_sent(5, "SE")
+        m.items_new(12, "Design Sphere")
+        m.items_new(5, "SE")
+        m.items_sent(17)
         m.drops(Counter({"short_text": 2, "dup": 3, "reply": 1}))
         m.fetch_ok, m.fetch_fail, m.sent_ok, m.sent_fail = 4, 1, 3, 0
         self.assertAlmostEqual(m.items_per_sec(), 17 / 60)
+        self.assertAlmostEqual(m.sent_per_sec(), 17 / 60)
         text = m.format(target=15, accounts_enabled=2, accounts_total=3)
         self.assertIn("new/sec(60s)=0.28 target=15", text)
         self.assertIn("fetch_ok=4 fetch_fail=1", text)

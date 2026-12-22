@@ -67,7 +67,7 @@ class Settings:
     community_interval_jitter: float
     community_page_delay_sec: float
     community_retry_sec: float
-    max_workers: int  # 0 = auto: min(accounts_enabled, 8)
+    max_workers: int  # 0 = one worker per enabled account
     metrics_interval_sec: float
     # module 3: fair account queue / per-account rate limits (all have defaults: older Settings(...) calls keep working)
     min_account_gap_sec: float = 15.0
@@ -82,6 +82,12 @@ class Settings:
     page_sticky_account: bool = False  # True: next cursor page waits for the SAME account (still honours the gap)
     profiles_dir: str = "profiles"  # browser profiles of scripts/login_account.py (git-ignored)
     profile_max_mb: int = 150  # warn threshold per profile
+    # module 3: community throughput
+    community_early_stop: bool = True
+    community_interval_deep_cold_sec: float = 600.0
+    community_deep_cold_after: int = 3  # visits in a row with new=0; 0 = deep cold off
+    config_reload_sec: float = 60.0  # 0 = no hot reload
+    seen_max_size: int = 500_000
 
 
 def load_settings(env_file: str | None = ".env") -> Settings:
@@ -112,7 +118,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         singbox_enabled=_env_bool("SINGBOX_ENABLED", True),
         rebind_on_dead_node=_env_bool("REBIND_ON_DEAD_NODE", False),
         community_max_pages=max(1, _env_int("COMMUNITY_MAX_PAGES", 3)),
-        community_interval_hot_sec=_env_float("COMMUNITY_INTERVAL_HOT_SEC", 30),
+        community_interval_hot_sec=_env_float("COMMUNITY_INTERVAL_HOT_SEC", 25),
         community_interval_cold_sec=_env_float("COMMUNITY_INTERVAL_COLD_SEC", 120),
         community_interval_jitter=min(max(_env_float("COMMUNITY_INTERVAL_JITTER", 0.2), 0.0), 0.9),
         community_page_delay_sec=max(0.0, _env_float("COMMUNITY_PAGE_DELAY_SEC", 0.5)),
@@ -131,6 +137,11 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         page_sticky_account=_env_bool("PAGE_STICKY_ACCOUNT", False),
         profiles_dir=_env_str("PROFILES_DIR", "profiles"),
         profile_max_mb=max(10, _env_int("PROFILE_MAX_MB", 150)),
+        community_early_stop=_env_bool("COMMUNITY_EARLY_STOP", True),
+        community_interval_deep_cold_sec=max(0.0, _env_float("COMMUNITY_INTERVAL_DEEP_COLD_SEC", 600)),
+        community_deep_cold_after=max(0, _env_int("COMMUNITY_DEEP_COLD_AFTER", 3)),
+        config_reload_sec=max(0.0, _env_float("CONFIG_RELOAD_SEC", 60)),
+        seen_max_size=max(1000, _env_int("SEEN_MAX_SIZE", 500_000)),
     )
 
 

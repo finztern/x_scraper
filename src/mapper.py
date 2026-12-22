@@ -44,7 +44,7 @@ class Mapper:
             "username": raw.screen_name,
             "author": sha1_hex(raw.user_rest_id or raw.screen_name),
             "language": raw.lang or "und",
-            "raw_content": " -- ".join([raw.text, *raw.urls]),
+            "content": " -- ".join([raw.text, *raw.urls]),
             "title": None,
             "source": f"community:{raw.community_id}",
             "collected_at": now_utc_z(),

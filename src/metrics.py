@@ -18,7 +18,8 @@ class Metrics:
         self.fetch_fail = 0
         self.sent_ok = 0
         self.sent_fail = 0
-        self._new: deque[tuple[float, str, int]] = deque()  # (ts, community name, count) — items accepted by the collector
+        self._new: deque[tuple[float, str, int]] = deque()  # (ts, community name, count) — unique items found
+        self._sent: deque[tuple[float, str, int]] = deque()  # (ts, "", count) — items accepted by the collector
         self._drops: deque[tuple[float, str, int]] = deque()  # (ts, reason, count)
 
     def _trim(self, events: deque, now: float) -> None:
@@ -27,9 +28,13 @@ class Metrics:
 
     # ---------------------------------------------------------------- record
 
-    def items_sent(self, n: int, community: str = "?") -> None:
+    def items_new(self, n: int, community: str = "?") -> None:
         if n > 0:
             self._new.append((self._clock(), community, n))
+
+    def items_sent(self, n: int) -> None:
+        if n > 0:
+            self._sent.append((self._clock(), "", n))
 
     def drops(self, reasons: Counter | dict) -> None:
         now = self._clock()
@@ -43,6 +48,11 @@ class Metrics:
         now = self._clock()
         self._trim(self._new, now)
         return sum(n for _, _, n in self._new) / self._window
+
+    def sent_per_sec(self) -> float:
+        now = self._clock()
+        self._trim(self._sent, now)
+        return sum(n for _, _, n in self._sent) / self._window
 
     def new_by_community(self) -> Counter[str]:
         now = self._clock()
@@ -68,7 +78,7 @@ class Metrics:
         parts += [f"{k}={v}" for k, v in sorted(drops.items()) if k not in DROP_ORDER]
         top_list = ", ".join(f"{name}={n}" for name, n in self.new_by_community().most_common(top)) or "-"
         return (
-            f"metrics: new/sec(60s)={self.items_per_sec():.2f} target={target:g} | "
+            f"metrics: new/sec(60s)={self.items_per_sec():.2f} target={target:g} sent/sec(60s)={self.sent_per_sec():.2f} | "
             f"fetch_ok={self.fetch_ok} fetch_fail={self.fetch_fail} | "
             f"collector_ok={self.sent_ok} collector_fail={self.sent_fail} | http={dict(self.http) or '-'}\n"
             f"  drops(60s): {' '.join(parts)}\n"

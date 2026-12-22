@@ -1,31 +1,17 @@
 targets:
   communities:
+    # Add your community ids here (50-300 is the intended size). `id` = the number from
+    # https://x.com/i/communities/<id>. `name` and `priority` are optional, higher priority = visited first.
+    # The list is re-read every CONFIG_RELOAD_SEC, no restart needed.
     - id: "1453877367030484992"
       name: "Design Sphere"
       enabled: true
-      priority: 1
+      priority: 2
     - id: "1699807431709041070"
       name: "Software Engineering"
       enabled: true
-      priority: 2
-    # --- add your own communities below (target: 10-30 ids). `id` = the number from the community URL
-    #     https://x.com/i/communities/<id>. Lower `priority` number = visited first when several are due.
+      priority: 1
     # - id: "REPLACE_WITH_COMMUNITY_ID"
-    #   name: "Community 3"
-    #   enabled: true
-    #   priority: 3
-    # - id: "REPLACE_WITH_COMMUNITY_ID"
-    #   name: "Community 4"
-    #   enabled: true
-    #   priority: 4
-    # - id: "REPLACE_WITH_COMMUNITY_ID"
-    #   name: "Community 5"
-    #   enabled: true
-    #   priority: 5
-    # - id: "REPLACE_WITH_COMMUNITY_ID"
-    #   name: "Community 6"
-    #   enabled: false   # kept in the file but skipped
-    #   priority: 6
 
 filters:
   max_age_seconds: 86400

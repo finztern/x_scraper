@@ -122,11 +122,12 @@ One **visit** = one worker, one leased account, one community: page 1 (`cursor=n
 `COMMUNITY_MAX_PAGES` (default 3) more pages by the `Bottom` cursor from the response, while a page still brings
 new items. A page with 0 new items (or no cursor) stops the visit early.
 
-* **Workers**: `MAX_WORKERS` (empty/0 = `min(accounts_enabled, 8)`) asyncio tasks. An account is leased
+* **Workers**: `MAX_WORKERS` (empty/0 = one per enabled account) asyncio tasks. An account is leased
   (`in_use`) for the whole visit and is never given to two workers at once; the sticky account -> node binding is unchanged.
 * **Scheduler** (`src/scheduler.py`): after a visit with new items the community is due again in
-  `COMMUNITY_INTERVAL_HOT_SEC` (30), with 0 new in `COMMUNITY_INTERVAL_COLD_SEC` (120), both with
-  +-`COMMUNITY_INTERVAL_JITTER` (0.2) random jitter. Among due communities the lowest `priority` goes first.
+  `COMMUNITY_INTERVAL_HOT_SEC` (25), with 0 new in `COMMUNITY_INTERVAL_COLD_SEC` (120), after
+  `COMMUNITY_DEEP_COLD_AFTER` empty visits in `COMMUNITY_INTERVAL_DEEP_COLD_SEC` (600), all with
+  +-`COMMUNITY_INTERVAL_JITTER` (0.2) random jitter. Among due communities the higher `priority` goes first.
   If the account fails (429/403/network) the community comes back in `COMMUNITY_RETRY_SEC` and keeps its hot/cold state.
 * **Metrics** every `METRICS_INTERVAL_SEC` (60):
 
@@ -192,7 +193,7 @@ Item format (all values from the X response; `collected_at` is our clock, `sourc
   "username": "<screen_name>",
   "author": "<sha1 of user rest_id>",
   "language": "ja",
-  "raw_content": "<text> -- <expanded link> -- <media url>",
+  "content": "<text> -- <expanded link> -- <media url>",
   "title": null,
   "source": "community:1453877367030484992",
   "collected_at": "2026-12-20T15:05:10Z"
@@ -212,7 +213,7 @@ Item format (all values from the X response; `collected_at` is our clock, `sourc
   (a restart may resend recent items).
 * Errors: 429 -> account backoff from `x-rate-limit-reset` (not counted as a fail); 401/403/network/proxy errors ->
   `fail_count`; X error codes 64/32/89/326 (suspended / auth / locked) disable the account immediately.
-* `config.yaml` `priority` (lower number = first) decides which due community is visited first (Module 2 scheduler).
+* `config.yaml` `priority` (higher number = first) decides which due community is visited first (Module 2 scheduler).
 
 ## Tests
 
@@ -272,7 +273,7 @@ layer got smarter.
 2. Leave `proxy` / `node_tag` empty: each account is bound to a free VPN node once and forever.
 3. Throughput is roughly `accounts / (MIN_ACCOUNT_GAP_SEC + jitter/2 + request time)` requests per second: 10 accounts and a
    15-20 s gap are ~0.55 requests/s. For more speed add accounts (or lower the gap carefully), not workers.
-4. `MAX_WORKERS` empty = `min(accounts, 8)`; more workers than ready accounts only wait.
+4. `MAX_WORKERS` empty = number of enabled accounts; more workers than ready accounts only wait.
 
 ### Log examples
 
@@ -343,3 +344,27 @@ python scripts/login_account.py --id acc_003 --wipe-after   # no profile kept at
 ```
 
 `PROFILE_MAX_MB` (150) only triggers a warning.
+
+## Тюнинг throughput (Communities)
+
+**Как добавить communities:** в `config.yaml` → `targets.communities`, `id` = число из `https://x.com/i/communities/<id>`
+(поля `name`, `enabled`, `priority` необязательны; **больший** `priority` = раньше). Список перечитывается раз в
+`CONFIG_RELOAD_SEC` без рестарта. Битый или пустой файл не применяется. Фильтры и аккаунты требуют рестарта.
+
+| Env | Default | Смысл |
+|---|---|---|
+| `COMMUNITY_INTERVAL_HOT_SEC` | 25 | после visit с new>0 |
+| `COMMUNITY_INTERVAL_COLD_SEC` | 120 | после new=0 |
+| `COMMUNITY_INTERVAL_DEEP_COLD_SEC` | 600 | после K пустых visit подряд |
+| `COMMUNITY_DEEP_COLD_AFTER` | 3 | K (0 = выключено) |
+| `COMMUNITY_INTERVAL_JITTER` | 0.2 | ±20% к интервалам |
+| `COMMUNITY_MAX_PAGES` | 3 | страниц за visit |
+| `COMMUNITY_EARLY_STOP` | true | new=0 на странице → стоп |
+| `MAX_WORKERS` | 0 | 0 = по числу аккаунтов |
+| `CONFIG_RELOAD_SEC` | 60 | 0 = без hot reload |
+| `SEEN_MAX_SIZE` | 500000 | лимит кэша dedup |
+
+Потолок запросов ≈ `аккаунты / (MIN_ACCOUNT_GAP_SEC + ACCOUNT_GAP_JITTER_SEC/2)`: 10 аккаунтов ≈ 0.57 запроса/с.
+Если в метриках `due` постоянно большой — не хватает аккаунтов, а не communities.
+
+Текст поста со ссылками уходит на collector в поле `content`.
