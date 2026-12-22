@@ -84,6 +84,7 @@ class Settings:
     profile_max_mb: int = 150  # warn threshold per profile
     # module 3: community throughput
     community_early_stop: bool = True
+    force_regen_ua: bool = False  # True: assign user_agent / impersonate / accept_language of all accounts again
     community_interval_deep_cold_sec: float = 600.0
     community_deep_cold_after: int = 3  # visits in a row with new=0; 0 = deep cold off
     config_reload_sec: float = 60.0  # 0 = no hot reload
@@ -135,6 +136,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         fail_cooldown_max_sec=max(0.0, _env_float("FAIL_COOLDOWN_MAX_SEC", 1800)),
         account_state_file=_env_str("ACCOUNT_STATE_FILE", "accounts/state.json"),
         page_sticky_account=_env_bool("PAGE_STICKY_ACCOUNT", False),
+        force_regen_ua=_env_bool("FORCE_REGEN_UA", False),
         profiles_dir=_env_str("PROFILES_DIR", "profiles"),
         profile_max_mb=max(10, _env_int("PROFILE_MAX_MB", 150)),
         community_early_stop=_env_bool("COMMUNITY_EARLY_STOP", True),
