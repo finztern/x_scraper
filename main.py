@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 import time
@@ -437,7 +438,12 @@ async def amain() -> int:
     runner = Runner(settings, config, manager, stop)
     try:
         if replay:
-            return await run_replay(runner)
+            code = await run_replay(runner)
+            if code == 0 and os.environ.get("REPLAY_HOLD", "").strip().lower() == "true":
+                # Docker: a clean exit would be restarted and replay the HAR files over and over
+                log.info("replay done; idling until stopped (add accounts and restart the parser)")
+                await stop.wait()
+            return code
 
         if not settings.x_bearer_token and any(not s.account.authorization for s in manager.states if s.enabled):
             log.error("X_BEARER_TOKEN is empty and some accounts have no 'authorization' — "

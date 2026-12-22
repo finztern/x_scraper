@@ -6,6 +6,8 @@ profiles/
 nodes.txt
 singbox-runtime.json
 node_ports.json
+state/*
+!state/.gitkeep
 
 # runtime output
 out/*

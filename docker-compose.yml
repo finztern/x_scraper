@@ -1,0 +1,71 @@
+name: x_scraper
+
+# No ports are published on purpose: parser and sing-box share one network namespace (SOCKS on 127.0.0.1),
+# the collector on the host is reached through host.docker.internal.
+
+x-common: &common
+  image: x_scraper:local
+  # files written into the mounted folders belong to the host user; change PUID / PGID in .env if `id -u` is not 1000
+  user: "${PUID:-1000}:${PGID:-1000}"
+  env_file:
+    - path: .env
+      required: false
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
+
+x-paths: &paths
+  NODES_FILE: state/nodes.txt
+  SINGBOX_CONFIG: state/singbox-runtime.json
+  NODE_PORTS_FILE: state/node_ports.json
+
+services:
+  vpn:
+    <<: *common
+    pull_policy: never
+    entrypoint: ["sh", "scripts/docker-entrypoint-vpn.sh"]
+    environment: *paths
+    volumes:
+      - ./state:/app/state
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "scripts/docker_wait_socks.py"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+      start_interval: 2s
+
+  parser:
+    <<: *common
+    build: .
+    network_mode: "service:vpn"
+    depends_on:
+      vpn:
+        condition: service_healthy
+        restart: true
+    entrypoint: ["sh", "scripts/docker-entrypoint-parser.sh"]
+    command: ["python", "main.py"]
+    environment:
+      <<: *paths
+      # the vpn service owns the subscription; the parser only reads state/nodes.txt
+      VPN_SUBSCRIPTION_URL: ""
+      COLLECTOR_URL: "${COLLECTOR_URL:-http://host.docker.internal:9000/store_items}"
+      CONFIG_FILE: config.yaml
+      ACCOUNTS_FILE: accounts/accounts.json
+      ACCOUNT_STATE_FILE: accounts/state.json
+      OUT_DIR: out
+      HAR_DIR: HAR
+      # keep the container idle after a DRY_RUN replay (no accounts) instead of restart-looping
+      REPLAY_HOLD: "true"
+    volumes:
+      - ./state:/app/state
+      - ./accounts:/app/accounts
+      - ./out:/app/out
+      - ./config.yaml:/app/config.yaml:ro
+      - ./HAR:/app/HAR:ro
+    stop_grace_period: 40s

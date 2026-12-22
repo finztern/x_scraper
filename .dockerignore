@@ -1,0 +1,17 @@
+.git
+HAR
+tz
+out
+state
+profiles
+.env
+accounts/accounts.json
+accounts/state.json
+nodes.txt
+node_ports.json
+singbox-runtime.json
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.venv
+venv
