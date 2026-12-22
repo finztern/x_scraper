@@ -59,7 +59,8 @@ def make_settings(**overrides) -> Settings:
     with mock.patch.dict(os.environ, {}, clear=False):
         base = load_settings(env_file=None)
     # tests run without gaps / cooldowns / state file unless a test asks for them explicitly
-    defaults = dict(min_account_gap_sec=0.0, account_gap_jitter_sec=0.0, fail_cooldown_base_sec=0.0, account_state_file="")
+    defaults = dict(min_account_gap_sec=0.0, account_gap_jitter_sec=0.0, fail_cooldown_base_sec=0.0, account_state_file="",
+                    url_dedup_mode="off")
     return dataclasses.replace(base, **{**defaults, **overrides})
 
 

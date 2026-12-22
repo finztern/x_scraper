@@ -416,3 +416,26 @@ python scripts/login_account.py --id acc_003 --wipe-after   # no profile kept at
 Если в метриках `due` постоянно большой — не хватает аккаунтов, а не communities.
 
 Текст поста со ссылками уходит на collector в поле `content`.
+
+## URL-dedup (Exorde url-check)
+
+Spec: [`tz/MODULE_5_URL_DEDUP.md`](tz/MODULE_5_URL_DEDUP.md). The local `SeenCache` only knows what this process has
+seen. Before `send`, the urls of each page are also checked with `POST {URL_DEDUP_API}/v1/check`, so posts the network
+already has are not sent to the collector and `new/sec` shows real unique items.
+
+| Env | Default | Meaning |
+|-----|---------|---------|
+| `URL_DEDUP_MODE` | `enforce` | `off` / `shadow` (count only) / `enforce` (drop, reason `url_dedup`) |
+| `URL_DEDUP_API` | `https://url-check.exorde.network` | API base url, no key |
+| `URL_DEDUP_BATCH` | `48` | max urls per request |
+| `URL_DEDUP_TIMEOUT_SECONDS` | `5` | request timeout |
+| `URL_DEDUP_TTL_SECONDS` | `259200` | lifetime of a cached duplicate |
+| `URL_DEDUP_CACHE_MAX` | `200000` | LRU size |
+| `URL_DEDUP_PROXY` | empty | optional proxy for the check only |
+
+* Errors and timeouts never drop items (`errors` counter).
+* Docker: with an empty `URL_DEDUP_PROXY` the request leaves from the container's own (host) IP. Account SOCKS nodes
+  are never used for it.
+* The check also runs with `DRY_RUN=true` and real accounts; the offline HAR replay never calls it.
+* In page lines `new=` is new for this process (drives the scheduler, unchanged), `url_dup=` is what the network
+  already has, `sent=` is what was sent.
