@@ -43,7 +43,6 @@ class Mapper:
             "created_at": iso_from_ms(raw.created_at_ms),
             "username": raw.screen_name,
             "author": str(raw.user_rest_id or raw.screen_name),  # raw id: the collector hashes it
-            "language": raw.lang or "und",
             "content": " -- ".join([raw.text, *raw.urls]),
             "title": None,
             "source": f"community:{raw.community_id}",

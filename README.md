@@ -230,6 +230,8 @@ curl -i -X POST "$COLLECTOR_URL" -H 'Content-Type: application/json' --data @out
 
 `author`: сырой id, hash делает collector (без id — `screen_name`).
 
+Поля `language` в item нет: язык определяет collector пайплайна; парсер язык не детектит.
+
 Item format (all values from the X response; `collected_at` is our clock, `source` names the queried community):
 
 ```json
@@ -241,7 +243,6 @@ Item format (all values from the X response; `collected_at` is our clock, `sourc
   "created_at": "2026-12-20T10:29:08Z",
   "username": "<screen_name>",
   "author": "<user rest_id>",
-  "language": "ja",
   "content": "<text> -- <expanded link> -- <media url>",
   "title": null,
   "source": "community:1453877367030484992",
