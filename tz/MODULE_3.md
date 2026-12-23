@@ -11,6 +11,8 @@
 
 ---
 
+`author`: сырой id, hash делает collector.
+
 ## 1. Обязательный фикс схемы: `raw_content` → `content`
 
 1. В mapper / sender / tests / README / example JSON: поле **`content`**, не `raw_content`.

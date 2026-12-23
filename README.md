@@ -228,6 +228,8 @@ curl -i -X POST "$COLLECTOR_URL" -H 'Content-Type: application/json' --data @out
 
 3. Switch to `DRY_RUN=false`: the log shows `collector=200` and the collector side receives the same JSON arrays.
 
+`author`: сырой id, hash делает collector (без id — `screen_name`).
+
 Item format (all values from the X response; `collected_at` is our clock, `source` names the queried community):
 
 ```json
@@ -238,7 +240,7 @@ Item format (all values from the X response; `collected_at` is our clock, `sourc
   "external_parent_id": "<rest_id>",
   "created_at": "2026-12-20T10:29:08Z",
   "username": "<screen_name>",
-  "author": "<sha1 of user rest_id>",
+  "author": "<user rest_id>",
   "language": "ja",
   "content": "<text> -- <expanded link> -- <media url>",
   "title": null,

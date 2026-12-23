@@ -6,7 +6,7 @@ import re
 import time
 
 from .models import FiltersConfig, RawTweet
-from .utils import iso_from_ms, now_utc_z, sha1_hex
+from .utils import iso_from_ms, now_utc_z
 
 
 class Mapper:
@@ -42,7 +42,7 @@ class Mapper:
             "external_parent_id": raw.rest_id,  # top-level post: self-reference
             "created_at": iso_from_ms(raw.created_at_ms),
             "username": raw.screen_name,
-            "author": sha1_hex(raw.user_rest_id or raw.screen_name),
+            "author": str(raw.user_rest_id or raw.screen_name),  # raw id: the collector hashes it
             "language": raw.lang or "und",
             "content": " -- ".join([raw.text, *raw.urls]),
             "title": None,

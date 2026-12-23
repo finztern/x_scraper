@@ -199,7 +199,15 @@ class HarMappingTests(unittest.TestCase):
                 self.assertTrue(item["content"].startswith(raw.text))
                 self.assertNotIn("raw" + "_content", item)
                 self.assertEqual(item["source"], f"community:{cid}")
+                self.assertEqual(item["author"], raw.user_rest_id or raw.screen_name)
+                self.assertNotRegex(item["author"], r"^[0-9a-f]{40}$")
         self.assertGreater(total, 30)
+
+    def test_author_falls_back_to_screen_name(self):
+        cid, data = self.responses[0]
+        raw = dataclasses.replace(parse_timeline(data, cid).tweets[0], user_rest_id=None)
+        item, _ = Mapper(self.config.filters).map(raw, ignore_age=True)
+        self.assertEqual(item["author"], raw.screen_name)
 
     def test_age_filter(self):
         cid, data = self.responses[0]
@@ -222,6 +230,8 @@ class HarMappingTests(unittest.TestCase):
             self.assertEqual(len(files), 2)
             items = [i for f in files for i in json.loads(f.read_text())]
             self.assertGreater(len(items), 30)
+            for item in items:
+                self.assertNotRegex(item["author"], r"^[0-9a-f]{40}$")
 
     def test_request_variables_match_har_byte_for_byte(self):
         har = json.loads((ROOT / "HAR" / "1453877367030484992").read_text())
