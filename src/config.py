@@ -89,6 +89,21 @@ class Settings:
     community_deep_cold_after: int = 3  # visits in a row with new=0; 0 = deep cold off
     config_reload_sec: float = 60.0  # 0 = no hot reload
     seen_max_size: int = 500_000
+    # module 5: Exorde URL-dedup before send (load_settings defaults to enforce)
+    url_dedup_mode: str = "off"  # off | shadow | enforce
+    url_dedup_api: str = "https://url-check.exorde.network"
+    url_dedup_batch: int = 48
+    url_dedup_timeout_sec: float = 5.0
+    url_dedup_ttl_sec: float = 259_200.0
+    url_dedup_cache_max: int = 200_000
+    url_dedup_proxy: str = ""
+
+
+def _env_dedup_mode() -> str:
+    mode = _env_str("URL_DEDUP_MODE", "enforce").lower() or "enforce"
+    if mode not in ("off", "shadow", "enforce"):
+        raise ValueError(f"URL_DEDUP_MODE must be off, shadow or enforce, got {mode!r}")
+    return mode
 
 
 def load_settings(env_file: str | None = ".env") -> Settings:
@@ -144,6 +159,13 @@ def load_settings(env_file: str | None = ".env") -> Settings:
         community_deep_cold_after=max(0, _env_int("COMMUNITY_DEEP_COLD_AFTER", 3)),
         config_reload_sec=max(0.0, _env_float("CONFIG_RELOAD_SEC", 60)),
         seen_max_size=max(1000, _env_int("SEEN_MAX_SIZE", 500_000)),
+        url_dedup_mode=_env_dedup_mode(),
+        url_dedup_api=_env_str("URL_DEDUP_API") or "https://url-check.exorde.network",
+        url_dedup_batch=max(1, _env_int("URL_DEDUP_BATCH", 48)),
+        url_dedup_timeout_sec=max(0.1, _env_float("URL_DEDUP_TIMEOUT_SECONDS", 5)),
+        url_dedup_ttl_sec=max(0.0, _env_float("URL_DEDUP_TTL_SECONDS", 259_200)),
+        url_dedup_cache_max=max(1, _env_int("URL_DEDUP_CACHE_MAX", 200_000)),
+        url_dedup_proxy=_env_str("URL_DEDUP_PROXY"),
     )
 
 

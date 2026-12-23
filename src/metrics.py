@@ -18,6 +18,10 @@ class Metrics:
         self.fetch_fail = 0
         self.sent_ok = 0
         self.sent_fail = 0
+        self.url_dedup_checked = 0  # urls answered by the API
+        self.url_dedup_dup = 0  # duplicates found (API + cache)
+        self.url_dedup_errors = 0  # failed requests
+        self.url_dedup_cache_hits = 0
         self._new: deque[tuple[float, str, int]] = deque()  # (ts, community name, count) — unique items found
         self._sent: deque[tuple[float, str, int]] = deque()  # (ts, "", count) — items accepted by the collector
         self._drops: deque[tuple[float, str, int]] = deque()  # (ts, reason, count)
@@ -71,6 +75,14 @@ class Metrics:
         return out
 
     # ------------------------------------------------------------------ text
+
+    def url_dedup_line(self, mode: str) -> str:
+        seen = self.url_dedup_checked + self.url_dedup_cache_hits
+        rate = self.url_dedup_dup / seen if seen else 0.0
+        return (
+            f"url_dedup mode={mode} checked={self.url_dedup_checked} dup={self.url_dedup_dup} dup_rate={rate:.1%} "
+            f"errors={self.url_dedup_errors} cache_hits={self.url_dedup_cache_hits}"
+        )
 
     def format(self, target: float, accounts_enabled: int, accounts_total: int, top: int = 5) -> str:
         drops = self.drops_window()

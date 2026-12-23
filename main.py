@@ -33,6 +33,7 @@ from src.replay import load_har_community_responses
 from src.scheduler import CommunityScheduler
 from src.sender import Sender
 from src.subscription import SubscriptionError, sync_nodes_file
+from src.url_dedup import UrlDedup
 from src.utils import mask_url, safe_error
 
 log = logging.getLogger("x_scraper")
@@ -148,6 +149,7 @@ class Runner:
         self.mapper = Mapper(config.filters)
         self.seen = SeenCache(settings.seen_max_size, ttl=config.filters.max_age_seconds + 3600)
         self.metrics = Metrics()
+        self.url_dedup = UrlDedup(settings, self.metrics)
         self.scheduler = CommunityScheduler(
             config.enabled_communities(),
             hot_sec=settings.community_interval_hot_sec,
@@ -162,7 +164,7 @@ class Runner:
     async def process_page(self, state: AccountState | None, community: CommunityTarget, data: dict, http: int | str,
                            remaining: int | None, ignore_age: bool = False, page: int = 1, max_pages: int = 1,
                            info: GapInfo | None = None) -> PageStats:
-        """parse -> map -> dedup -> send. Returns page stats incl. the bottom cursor."""
+        """parse -> map -> local dedup -> network URL-dedup -> send. Returns page stats incl. the bottom cursor."""
         parsed = parse_timeline(data, community.id)
         items: list[dict] = []
         drops: Counter[str] = Counter()
@@ -176,25 +178,34 @@ class Runner:
         new_items = [i for i in items if i["external_id"] in fresh_ids]
         if len(items) > len(new_items):
             drops["dup"] += len(items) - len(new_items)
+        dup_urls = await self.url_dedup.find_duplicates([i["url"] for i in new_items])
+        url_dups = sum(i["url"] in dup_urls for i in new_items)
+        to_send = new_items
+        if self.url_dedup.mode == "enforce" and url_dups:
+            # dropped ids stay reserved in SeenCache: the network already has them
+            to_send = [i for i in new_items if i["url"] not in dup_urls]
+            drops["url_dedup"] += url_dups
         self.metrics.drops(drops)
-        self.metrics.items_new(len(new_items), community.name or community.id)
-        result = await self.sender.send(new_items, label=f"community_{community.id}")
-        if new_items and not result.ok:
-            self.seen.release([i["external_id"] for i in new_items])
+        self.metrics.items_new(len(to_send), community.name or community.id)
+        result = await self.sender.send(to_send, label=f"community_{community.id}")
+        if to_send and not result.ok:
+            self.seen.release([i["external_id"] for i in to_send])
             self.metrics.sent_fail += 1
-        elif new_items:
+        elif to_send:
             self.metrics.sent_ok += 1
-            self.metrics.items_sent(len(new_items))
+            self.metrics.items_sent(len(to_send))
         target = result.path if result.path else result.status
         if info is not None:
             tail = " " + info.fmt()  # rl_remaining gap next_in queue_ready
         else:
             tail = f" rl_remaining={remaining}" if remaining is not None else ""
+        if self.url_dedup.mode != "off":
+            tail = f" url_dup={url_dups}" + tail
         log.info(
             "acc=%s community=%s page=%d/%d cursor=%s fetched=%d kept=%d new=%d sent=%d http=%s collector=%s%s dropped=%s",
             state.id if state else "replay", community.id, page, max_pages, "yes" if parsed.cursor_bottom else "no",
-            len(parsed.tweets), len(items), len(new_items), len(new_items) if result.ok else 0, http,
-            target if new_items else "-", tail, dict(drops) or "-",
+            len(parsed.tweets), len(items), len(new_items), len(to_send) if result.ok else 0, http,
+            target if to_send else "-", tail, dict(drops) or "-",
         )
         return PageStats(cursor=parsed.cursor_bottom, fetched=len(parsed.tweets), kept=len(items), new=len(new_items),
                          send_ok=result.ok, dup=len(items) - len(new_items))
@@ -339,6 +350,8 @@ class Runner:
                 return
             enabled, total = self.manager.stats()
             log.info(self.metrics.format(self.settings.target_items_per_sec, enabled, total))
+            if self.url_dedup.mode != "off":
+                log.info(self.metrics.url_dedup_line(self.url_dedup.mode))
             log.info(self.manager.metrics_line())
             c = self.scheduler.counts()
             log.info("communities: total=%d due=%d in_flight=%d hot=%d cold=%d deep=%d unvisited=%d seen_ids=%d",
@@ -392,6 +405,7 @@ class Runner:
         self.manager.flush()
         await self.client.close()
         await self.sender.close()
+        await self.url_dedup.close()
 
 
 async def run_replay(runner: Runner) -> int:
@@ -401,6 +415,7 @@ async def run_replay(runner: Runner) -> int:
     if not responses:
         log.error("replay: no communityTimelineQuery responses for the enabled communities in %s/", runner.settings.har_dir)
         return 2
+    runner.url_dedup.mode = "off"  # replay is fully offline
     log.warning("DRY_RUN replay mode: no usable accounts -> replaying %d recorded response(s) from %s/ (age filter off)",
                 len(responses), runner.settings.har_dir)
     for cid, data in responses:
@@ -465,6 +480,7 @@ async def amain() -> int:
             return 2
         if settings.dry_run:
             log.warning("DRY_RUN=true: real requests to X, batches go to %s/ (nothing is sent to the collector)", settings.out_dir)
+        log.info("url_dedup mode=%s api=%s", settings.url_dedup_mode, settings.url_dedup_api)
         await runner.run(extra)
         return 0
     except (SubscriptionError, RuntimeError, FileNotFoundError) as exc:
